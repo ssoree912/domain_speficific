@@ -7,6 +7,7 @@
 #   LM=llada NGEN=1600 KEEP=1100 BS=16 SPEC="llada_B2:b_rho=0.85" TAG=lladab2 ...  (generator LLaDA-8B-Instruct, seed copies
 #   and ill-formed problems filtered out; the labeler stays DiffusionGemma)
 # Students: Llama-3.2-1B, 3 epochs, seed 43 only (SEEDS to change), named aug1k_naive<TAG>_gsm8k_n1000_s<seed>. Resumable.
+# Scored by lm-eval alone (regex_acc); PARSE=1 adds the Qwen answer parser.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 GPY=~/.conda/envs/diffgemma/bin/python
@@ -18,14 +19,18 @@ D="data/synth/aug_naive_$TAG/gsm8k/n1000"
 step() { echo "[$(date '+%F %T')] $*"; }
 lines() { [ -f "$1" ] && wc -l < "$1" || echo 0; }
 
+# Score: lm-eval's own rule-based score, regex_acc of the PANGEA GSM8K task (no second model, 2026-12-04).
+# PARSE=1 also runs PANGEA's LLM answer parser (pangea_parse.py, Qwen2.5-7B -> pangea_acc_*.json, the old main score).
 train_eval() {  # name data seed
   local NAME=$1 DATA=$2 SEED=$3 CKPT="ckpt/$1" OUT="results/student/$1/gsm8k/len1024/out"
-  if ls "$OUT"/*/pangea_acc_* >/dev/null 2>&1; then step "$NAME already evaluated"; return; fi
-  [ -f "$CKPT/config.json" ] || { step "train $NAME ($(lines "$DATA") rows)"; $SPY scripts/train_student.py --data "$DATA" --out "$CKPT" --seed "$SEED"; }
-  step "eval $NAME"
-  PY=$SPY MODEL_PATH="$ROOT/$CKPT" MODEL_NAME="$NAME" bash scripts/run_student_eval.sh gsm8k
-  $SPY scripts/pangea_parse.py "$OUT"
-  rm -rf "$CKPT"
+  if ls "$OUT"/*/results_*.json >/dev/null 2>&1; then step "$NAME already evaluated"; else
+    [ -f "$CKPT/config.json" ] || { step "train $NAME ($(lines "$DATA") rows)"; $SPY scripts/train_student.py --data "$DATA" --out "$CKPT" --seed "$SEED"; }
+    step "eval $NAME"
+    PY=$SPY MODEL_PATH="$ROOT/$CKPT" MODEL_NAME="$NAME" bash scripts/run_student_eval.sh gsm8k
+    rm -rf "$CKPT"
+  fi
+  if [ -n "${PARSE:-}" ] && ! ls "$OUT"/*/pangea_acc_* >/dev/null 2>&1; then $SPY scripts/pangea_parse.py "$OUT"; fi
+  step "$NAME lm-eval regex_acc $($SPY -c "import glob, json, sys; f = sorted(glob.glob(sys.argv[1] + '/*/results_*.json'))[-1]; print(round(100 * json.load(open(f))['results']['pangea_gsm8k']['regex_acc,none'], 2))" "$OUT")"
 }
 
 EPY=/root/.venvs/embed/bin/python

@@ -1,23 +1,41 @@
-"""1k students: BC1 vs Naive dLLM vs gold vs Evol/skel, paired bootstrap (items paired, seeds resampled), format stats,
-per-step-bucket accuracy."""
+"""1k students: paired bootstrap against the first set (items paired, seeds resampled), format stats,
+per-step-bucket accuracy.
+  python scripts/probes/paired_1k.py naivelladanaive naivelladab2 gold --seeds 43
+Score (2026-12-04): lm-eval's own per-sample regex_acc (samples_*.jsonl, no second model). --metric llm uses PANGEA's
+LLM answer parser instead (parsed_*.jsonl from pangea_parse.py, Qwen2.5-7B; the main score before 2026-12-04)."""
 import json, glob, re, sys
 import numpy as np
 ROOT = '/workspace/domain/domain_speficific/results/student'
 
 
 def load(name):
-    fs = sorted(glob.glob(f'{ROOT}/{name}/gsm8k/len1024/out/*/parsed_*.jsonl'))
+    pat = 'parsed_*.jsonl' if METRIC == 'llm' else 'samples_*.jsonl'
+    fs = sorted(glob.glob(f'{ROOT}/{name}/gsm8k/len1024/out/*/{pat}'))
     if not fs:
         return None
-    return sorted((json.loads(l) for l in open(fs[-1])), key=lambda r: r['doc_id'])
+    rows = sorted((json.loads(l) for l in open(fs[-1])), key=lambda r: r['doc_id'])
+    if METRIC != 'llm':
+        rows = [{'correct': r['regex_acc'], 'generation': r['resps'][0][0]} for r in rows]
+    return rows
 
 
 args = sys.argv[1:]
-SEEDS = (42, 43, 44)
-if '--seeds' in args:  # e.g. --seeds 43: one student per set (the default since 2026-12-04); then only items are resampled
-    i = args.index('--seeds')
-    SEEDS = tuple(int(s) for s in args[i + 1].split(','))
+
+
+def opt(flag, default):
+    global args
+    if flag not in args:
+        return default
+    i = args.index(flag)
+    val = args[i + 1]
     args = args[:i] + args[i + 2:]
+    return val
+
+
+SEEDS = tuple(int(s) for s in opt('--seeds', '42,43,44').split(','))  # --seeds 43: one student per set (default since 2026-12-04)
+METRIC = opt('--metric', 'regex')
+assert METRIC in ('regex', 'llm'), METRIC
+print(f'score: {"lm-eval regex_acc" if METRIC == "regex" else "LLM answer parser (pangea_parse)"}')
 names = args or ['naive', 'naivebc1', 'gold', 'evol', 'skel']
 S = len(SEEDS)
 C, G = {}, {}
