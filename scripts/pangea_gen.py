@@ -12,6 +12,8 @@ Conditions (docs/PLAN.md):
   g1  Qwen2.5-7B-Instruct, autoregressive
   g2  Dream-v0-Instruct-7B, fixed canvas without anchors
   g3  Dream-v0-Instruct-7B, anchored canvas (scripts/anchors.py; GSM8K only so far)
+  g4  DiffusionGemma-26B-A4B-it (block diffusion, stock entropy-bound sampler) for writer, projection AND
+      annotation (the generator labels its own questions); run with ~/.conda/envs/diffgemma/bin/python
 
 Prompts are PANGEA's (pipeline/prompts), each reply primed with the stage's assistant prefix
 as in the official code, sampled with PANGEA's T 0.9 / top-p 0.7 / top-k 10 for Qwen and
@@ -41,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 PROMPTS = ROOT / "pipeline" / "prompts"
 QWEN = ROOT / "model" / "Qwen2.5-7B-Instruct"
 DREAM = ROOT / "model" / "Dream-v0-Instruct-7B"
+DGEMMA = ROOT / "model" / "diffusiongemma-26B-A4B-it"
 LABELER = QWEN
 
 # Assistant prefixes: the official MedQA code primes each reply with the start of the
@@ -100,6 +103,9 @@ def make_plan(args):
 
 
 def generator(args, stage):
+    if args.cond == "g4":  # every stage, annotation too (labeler = generator, as in PANGEA and docs 9);
+        from dgemma_chat import DGemmaChat  # its own sampler: PANGEA's T / top-p / top-k are ignored
+        return DGemmaChat(str(DGEMMA), batch_size=args.batch_size)
     if stage == "annotation" or args.cond == "g1":
         from llm import HFChat
         return HFChat(str(LABELER if stage == "annotation" else QWEN), batch_size=args.batch_size)
@@ -193,7 +199,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("stage", choices=["plan", "writer", "projection", "annotation", "export"])
     ap.add_argument("--domain", required=True, choices=["gsm8k", "medqa", "finqa"])
-    ap.add_argument("--cond", choices=["g1", "g2", "g3"])
+    ap.add_argument("--cond", choices=["g1", "g2", "g3", "g4"])
     ap.add_argument("--n", type=int, default=10000)
     ap.add_argument("--general", default="filtered.parquet", help="file under data/general/cot_collection")
     ap.add_argument("--seed", type=int, default=0)

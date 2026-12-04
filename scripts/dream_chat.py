@@ -36,6 +36,8 @@ class DreamChat:
         self.mask_id = self.model.config.mask_token_id
         self.batch_size = batch_size
         self.name = f"dream:{path}"
+        # rows whose canvas ends in a non-EOS token: the reply filled L and may be cut off
+        self.n_rows = self.n_full = 0
 
     def anchor_ids(self, text: str) -> list[int]:
         for prefix in _ANCHOR_PREFIXES:
@@ -156,9 +158,47 @@ class DreamChat:
                         generation_tokens_hook_func=place, generation_logits_hook_func=no_banned)
                 for r, i in enumerate(idx):
                     out[i] = self.decode(seq[r, plen:].tolist())
+                    self.n_rows += 1
+                    self.n_full += int(seq[r, -1].item() not in (self.tok.eos_token_id, self.tok.pad_token_id))
         return out
 
     def decode(self, ids: list[int]) -> str:
         """Drop EOS / pad tokens anywhere in the canvas (EOS may sit between anchored sections)."""
         drop = {self.tok.eos_token_id, self.tok.pad_token_id, self.mask_id}
         return self.tok.decode([t for t in ids if t not in drop], skip_special_tokens=True).strip()
+
+
+class DreamAR:
+    """HFChat-compatible front for DreamChat, so AR pipeline stages can run on Dream unchanged.
+
+    ``max_new_tokens`` becomes the canvas length L (Dream always writes exactly L tokens, EOS
+    padding the end), steps = round(L * steps_ratio). Without do_sample the call is greedy
+    (temperature 0: Dream's sample_tokens takes the argmax). With do_sample, ``sampling``
+    (set at construction) replaces the caller's kwargs when given, since Dream needs its own
+    temperature where an AR stage passes PANGEA's. ``anchors``: one {offset: text} for every
+    row, or a list with one per row.
+
+        llm = DreamAR("model/Dream-v0-Instruct-7B", sampling=dict(temperature=0.2, top_p=0.95, top_k=None))
+        outs = llm.chat(convs, max_new_tokens=384)                       # greedy
+        outs = llm.chat(convs, max_new_tokens=640, do_sample=True)        # sampled
+    """
+
+    def __init__(self, path: str, batch_size: int = 8, steps_ratio: float = 1.0, sampling: dict | None = None):
+        self.d = DreamChat(path, batch_size=batch_size)
+        self.tok, self.name = self.d.tok, self.d.name
+        self.steps_ratio, self.sampling = steps_ratio, sampling
+
+    def chat(self, conversations, max_new_tokens=512, assistant_prefix="", do_sample=False, anchors=None, **sampling):
+        L = max_new_tokens
+        if do_sample:
+            samp = dict(self.sampling or sampling)
+        else:
+            samp = dict(temperature=0.0, top_p=None, top_k=None)
+        if isinstance(anchors, dict):
+            anchors = [anchors] * len(conversations)
+        n0, f0 = self.d.n_rows, self.d.n_full
+        out = self.d.chat(conversations, gen_length=L, steps=max(1, round(L * self.steps_ratio)),
+                          assistant_prefix=assistant_prefix, anchors=anchors, **samp)
+        n, f = self.d.n_rows - n0, self.d.n_full - f0
+        print(f"[dream] L={L} rows={n} full_canvas={f / max(1, n):.2f}", flush=True)
+        return out

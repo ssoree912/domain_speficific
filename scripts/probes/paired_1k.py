@@ -1,0 +1,61 @@
+"""1k students: BC1 vs Naive dLLM vs gold vs Evol/skel, paired bootstrap (items paired, seeds resampled), format stats,
+per-step-bucket accuracy."""
+import json, glob, re, sys
+import numpy as np
+ROOT = '/workspace/domain/domain_speficific/results/student'
+
+
+def load(name):
+    fs = sorted(glob.glob(f'{ROOT}/{name}/gsm8k/len1024/out/*/parsed_*.jsonl'))
+    if not fs:
+        return None
+    return sorted((json.loads(l) for l in open(fs[-1])), key=lambda r: r['doc_id'])
+
+
+names = sys.argv[1:] or ['naive', 'naivebc1', 'gold', 'evol', 'skel']
+C, G = {}, {}
+for m in names:
+    rs = [load((f'gold_gsm8k_n1000_s{s}' if m == 'gold' else f'aug1k_{m}_gsm8k_n1000_s{s}')) for s in (42, 43, 44)]
+    if any(r is None for r in rs):
+        print('missing', m, [r is None for r in rs]); continue
+    C[m] = np.array([[r['correct'] for r in rr] for rr in rs], float)
+    G[m] = [[r['generation'] for r in rr] for rr in rs]
+N = next(iter(C.values())).shape[1]
+print('| set | s42 | s43 | s44 | mean ± sd | hit 1024 tok (no answer) | "The answer is" | median gen words |')
+print('|---|---|---|---|---|---|---|---|')
+for m in C:
+    a = C[m].mean(1) * 100
+    gens = [g for gg in G[m] for g in gg]
+    words = [len(g.split()) for g in gens]
+    ans = np.mean([bool(re.search(r'(?i)the answer is', g)) for g in gens])
+    long = np.mean([w > 600 and not re.search(r'(?i)the answer is', g) for g, w in zip(gens, words)])
+    print(f'| {m} | ' + ' | '.join(f'{x:.2f}' for x in a) + f' | {a.mean():.2f} ± {a.std(ddof=1):.2f} | {long:.3f} | {ans:.3f} | {int(np.median(words))} |')
+rng = np.random.default_rng(0)
+
+
+def boot(a, b, B=20000):
+    d = np.empty(B)
+    for k in range(B):
+        it = rng.integers(0, N, N)
+        d[k] = C[a][rng.integers(0, 3, 3)][:, it].mean() - C[b][rng.integers(0, 3, 3)][:, it].mean()
+    d *= 100
+    return d.mean(), np.percentile(d, 2.5), np.percentile(d, 97.5), (d > 0).mean()
+
+
+print('\npaired bootstrap (items paired, seeds resampled), diff in points [95% CI], P(diff>0)')
+base = 'naive'
+for m in C:
+    if m != base:
+        mu, lo, hi, p = boot(m, base)
+        print(f'  {m} - {base}: {mu:+.2f} [{lo:+.2f}, {hi:+.2f}]  P>0 {p:.3f}')
+
+# per step bucket (gold solution steps, from the eval samples)
+f = sorted(glob.glob(f'{ROOT}/aug1k_naive_gsm8k_n1000_s42/gsm8k/len1024/out/*/samples_*.jsonl'))[-1]
+samp = sorted((json.loads(l) for l in open(f)), key=lambda r: r['doc_id'])
+steps = np.clip(np.array([len(re.findall(r'<<', r['doc']['response'])) for r in samp]), 2, 6)
+lab = {2: '<=2', 3: '3', 4: '4', 5: '5', 6: '>=6'}
+print('\nacc by gold step count')
+print('| set | ' + ' | '.join(f'{lab[k]} (n={int((steps == k).sum())})' for k in range(2, 7)) + ' |')
+print('|---|' + '---|' * 5)
+for m in C:
+    print(f'| {m} | ' + ' | '.join(f'{C[m][:, steps == k].mean() * 100:.1f}' for k in range(2, 7)) + ' |')

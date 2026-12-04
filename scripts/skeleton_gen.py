@@ -90,9 +90,69 @@ def fmt(v):
     return str(int(v)) if float(v).is_integer() else f"{v:g}"
 
 
+# --lm dream: every Qwen stage (skeleton + repair, consistency solve, write, label, verify) runs on Dream.
+# Dream writes a fixed canvas, so each stage gets a canvas length near Qwen's observed output length
+# (skel_v3: skeleton max 197, solve max 321, label max 496 tokens) instead of Qwen's generation cap.
+LM = "qwen"
+TOKS = {"qwen": {"skeleton": 512, "solve": 768, "annotate": 1536},
+        "dream": {"skeleton": 320, "solve": 384, "annotate": 640},
+        "dgemma": {"skeleton": 768, "solve": 768, "annotate": 1536},  # block AR caps (3 canvases: fenced, indented JSON
+                                                                     # overran 2 canvases = 512 in the 16-candidate test)
+        "gemma4": {"skeleton": 768, "solve": 768, "annotate": 1536}}
+DGEMMA = ROOT / "model" / "diffusiongemma-26B-A4B-it"
+GEMMA4 = ROOT / "model" / "gemma-4-26B-A4B-it"
+CHECK_LM = None  # --check-lm: consistency solve, label and verify (default: LM)
+DREAM_ARGS = {}
+SKEL_ANCHORS = False  # dream: the skeleton's JSON keys are anchors on the canvas
+LENIENT_JSON = False  # --lenient-json: repair trailing commas / doubled "?" before giving up on a skeleton
+
+
+_POOL = {}  # one 26B model fits in memory at a time: loading one unloads the other
+
+
+def make_lm(batch_size, name=None):
+    name = name or LM
+    if name in _POOL:
+        _POOL[name].batch_size = batch_size
+        return _POOL[name]
+    if _POOL:
+        import gc, torch
+        _POOL.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+    if name == "qwen":
+        from llm import HFChat
+        m = HFChat(str(QWEN), batch_size=batch_size)
+    elif name == "dgemma":  # env diffgemma (transformers >= 5.8)
+        from dgemma_chat import DGemmaChat
+        m = DGemmaChat(str(DGEMMA), batch_size=batch_size)
+    elif name == "gemma4":  # env diffgemma
+        from gemma_chat import GemmaChat
+        m = GemmaChat(str(GEMMA4), batch_size=batch_size)
+    else:
+        from dream_chat import DreamAR
+        m = DreamAR(str(DREAM), batch_size=batch_size, **DREAM_ARGS)
+    _POOL[name] = m
+    return m
+
+
+def check_lm(batch_size):
+    return make_lm(batch_size, CHECK_LM or LM)
+
+
+def skeleton_canvas(llm):
+    """Fixed JSON scaffold for Dream skeletons: keys anchored, values infilled; one canvas for all k."""
+    plan = [('{"setting": "', 0), ('",\n "given": [', 40), ('],\n "program": [', 120), ('],\n "question": "', 84), ('"}', 36)]
+    return anchors.canvas(plan, lambda t: len(llm.d.anchor_ids(t)))
+
+
 V2 = False
 V3 = False  # implies V2 checks
 V5 = False  # v4 + steps = arithmetic lines, one operation per line, uniform k, stratified select
+V6 = False  # v5 + k bounded by the given quantities (no padding lines), procedural questions rejected, story-first feedback
+# a question that recites the computation ("If you take the sum ... multiply it by four, then subtract ...")
+PROCEDURAL = re.compile(r"\b(add(ing)?|subtract(ing)?|multipl(y|ying|ied)|divid(e|ing|ed)|sum of|difference between|"
+                        r"product of|quotient|the (final )?result|if you take)\b", re.I)
 V4 = False  # v3 + relaxed rules: uppercase vars, last line is the answer, literals equal to a given value, fraction values
 STOP = {"there", "their", "which", "about", "would", "these", "other", "where", "after", "being", "every",
         "total", "number", "people", "question", "answer", "following", "options"}
@@ -136,6 +196,13 @@ def check(sk, k, general=""):
         arith = sum(bool(re.search(r"[+\-*/]", l.split("=", 1)[1])) for l in lines)
         if (arith if V5 else len(lines)) < max(2, k - 1):
             return False, "too_few_steps", None
+        if V6:
+            # k operations need about k + 1 given quantities; more steps than that means the same quantities are
+            # recombined to pad the program (e.g. sum * 2 * 2 - diff ...)
+            if arith > len(given) + 1:
+                return False, f"padded_steps:{arith}", None
+            if len(PROCEDURAL.findall(q)) >= 2 or re.search(r"\b(final result|if you take|the result of)\b", q, re.I):
+                return False, "procedural_question", None
         if V2 or V3:
             if len(q.split()) < 4:
                 return False, "question_short", None
@@ -167,12 +234,18 @@ def solved_answer(text):
 
 def stage_verify(args):
     """Greedy independent solve of each written question; agreement with the program = math preserved."""
-    from llm import HFChat
-    llm = HFChat(str(QWEN), batch_size=32)
+    llm = check_lm(32 if (CHECK_LM or LM) == "qwen" else args.batch_size)
     for gen in args.gens:
         qs = read(OUT(args.n) / f"write_{gen}.jsonl")
-        outs = llm.chat([[{"role": "user", "content": SOLVE_PROMPT.format(q=q["question"])}] for q in qs], max_new_tokens=768)
+        prev = read(OUT(args.n) / f"verify_{gen}.jsonl") if args.incremental else []
+        if prev:  # --incremental: solve only questions without a verify row
+            done = {r["uid"] for r in prev}
+            qs = [q for q in qs if q["uid"] not in done]
+            print(f"verify --incremental {gen}: {len(prev)} kept, {len(qs)} to solve", flush=True)
+        outs = llm.chat([[{"role": "user", "content": SOLVE_PROMPT.format(q=q["question"])}] for q in qs], max_new_tokens=TOKS[CHECK_LM or LM]["solve"]) if qs else []
         with open(OUT(args.n) / f"verify_{gen}.jsonl", "w") as fh:
+            for r in prev:
+                fh.write(json.dumps(r) + "\n")
             for q, o in zip(qs, outs):
                 fh.write(json.dumps({"uid": q["uid"], "solve": o, "solve_answer": solved_answer(o)}) + "\n")
         print(f"verify {gen}: {len(qs)}")
@@ -185,6 +258,13 @@ def parse_json(text):
     m = re.search(r"\{.*\}", text, re.S)
     try:
         return json.loads(m.group(0)) if m else None
+    except json.JSONDecodeError:
+        if not LENIENT_JSON:
+            return None
+    fixed = re.sub(r",\s*([\]}])", r"\1", m.group(0))          # trailing commas
+    fixed = re.sub(r'\?"\s*\?"', '?"', fixed)                   # "...?"?" -> "...?"
+    try:  # first object only: DiffusionGemma sometimes writes the JSON a second time after the first
+        return json.JSONDecoder().raw_decode(fixed)[0]
     except json.JSONDecodeError:
         return None
 
@@ -213,7 +293,17 @@ def feedback(why, sk, k):
         "answer_in_question": "The final question must not contain the answer.",
         "inconsistent_skeleton": (f"A solver who read only the setting, the given phrases and the question got {det} instead of "
                                   f"the program's answer. Reword the phrases and the question so that they state every relation "
-                                  f"unambiguously and the problem has exactly the program's answer."),
+                                  f"unambiguously and the problem has exactly the program's answer."
+                                  + (" Put each relation into the story: a phrase should say what a number counts and how it "
+                                     "relates to the others (e.g. \"3 times as many red marbles as blue ones\"), so that a reader "
+                                     "recovers every program line from the setting and phrases alone. Keep the question a plain question "
+                                     "about the final quantity." if V6 else "")),
+        "padded_steps": (f"The program has {det} operations but only {len(var)} given quantities, so it reuses the same quantities to "
+                         f"pad steps. Each operation should bring in a new given quantity: add given quantities that the story "
+                         f"needs (with their phrases), and drop lines that recombine earlier results without a new quantity."),
+        "procedural_question": ("The question describes the calculation (sum, difference, multiply, then subtract ...). Ask instead "
+                                "about a quantity in the story, as a GSM8K question does (e.g. \"How many cookies are left?\"); the "
+                                "operations must follow from the setting and the phrases, not from the question."),
     }.get(head, f"The program could not be executed ({det}).")
     return msg + " Output only the corrected JSON."
 
@@ -222,13 +312,20 @@ def arith_steps(sk):
     return sum(bool(re.search(r"[+\-*/]", l.split("=", 1)[1])) for l in sk["program"] if "=" in l)
 
 
-def skeleton_rounds(llm, rows, repair):
-    """Generate, check and repair skeletons for ``rows``; returns kept, rejects, per-round reasons."""
+def skeleton_rounds(llm, rows, repair, batch_size=16):
+    """Generate, check and repair skeletons for ``rows``; returns kept, rejects, per-round reasons.
+    Skeletons come from the generator (LM); the consistency solve runs on the checker (CHECK_LM)."""
     kept, reasons, rejects, pending = [], {}, [], rows
     for rnd in range(repair + 1):
         if not pending:
             break
-        outs = llm.chat([r["conv"] for r in pending], max_new_tokens=512, do_sample=True, **SAMPLING)
+        llm = make_lm(batch_size)
+        if LM == "dream" and SKEL_ANCHORS:
+            anc, L = skeleton_canvas(llm)
+            outs = llm.chat([r["conv"] for r in pending], max_new_tokens=L, do_sample=True, anchors=anc, **SAMPLING)
+        else:
+            outs = llm.chat([r["conv"] for r in pending], max_new_tokens=TOKS[LM]["skeleton"], do_sample=True, **SAMPLING)
+        llm = None  # drop the reference, so loading the checker can free the generator
         passed, failed = [], []
         for r, o in zip(pending, outs):
             sk = parse_json(o)
@@ -237,7 +334,8 @@ def skeleton_rounds(llm, rows, repair):
         if V3 and passed:  # self-consistency: a plain rendering, solved greedily, gives the program's answer
             plain = [f"{sk['setting'].strip()} Given: " + "; ".join(g_["phrase"] for g_ in sk["given"]) + ". " + sk["question"].strip()
                      for _, _, sk, _, _ in passed]
-            sol = llm.chat([[{"role": "user", "content": SOLVE_PROMPT.format(q=p_)}] for p_ in plain], max_new_tokens=768)
+            sol = check_lm(batch_size).chat([[{"role": "user", "content": SOLVE_PROMPT.format(q=p_)}] for p_ in plain],
+                                            max_new_tokens=TOKS[CHECK_LM or LM]["solve"])
             ok_rows = []
             for (r, o, sk, why, ans), p_, so in zip(passed, plain, sol):
                 a_ = solved_answer(so)
@@ -262,22 +360,24 @@ def skeleton_rounds(llm, rows, repair):
 
 
 def stage_skeleton(args):
-    from llm import HFChat
     plan = read(ROOT / "data/synth/plan" / args.plan)
     rng = random.Random(0)
     ks = [2, 3, 4, 5, 6] if V5 else step_counts()
     rows = [{**r, "k": rng.choice(ks)} for r in plan[: args.n * args.cand]]
     lit = " only (no number literals except 1, and 100 for a percent)" if V3 else ' and small constants (like 2 for "twice")'
     rule = ("Each program line assigns one new variable by exactly one arithmetic operation (+, -, * or /) on given variables "
-            "and earlier variables{lit}, so the program has exactly {k} lines; the last line is answer = <expression>." if V5 else
+            "and earlier variables{lit}, so the program has exactly {k} lines; the last line is answer = <expression>." +
+            (" Use {g} given quantities, and let each line bring in a new given quantity (do not reuse earlier results "
+             "without a new quantity just to add lines). The final question asks about a quantity in the story and must not "
+             "describe the calculation." if V6 else "") if V5 else
             "Each program line assigns one new variable from given variables and earlier variables{lit}; the last line assigns answer.")
     for r in rows:
-        r["conv"] = [{"role": "user", "content": SKELETON_PROMPT.format(general=r["general"], seed=r["seed"], k=r["k"],
-                                                                        program_rule=rule.format(lit=lit, k=r["k"]))}]
+        r["conv"] = [{"role": "user", "content": SKELETON_PROMPT.replace("Use 2 to 5 given quantities", "Use 2 to 5 given quantities" if not V6 else "Use the number of given quantities stated below").format(general=r["general"], seed=r["seed"], k=r["k"],
+                                                                        program_rule=rule.format(lit=lit, k=r["k"], g=min(5, r["k"] + 1)))}]
     OUT(args.n).mkdir(parents=True, exist_ok=True)
-    llm = HFChat(str(QWEN), batch_size=args.batch_size)
+    llm = None  # loaded per round by skeleton_rounds (generator and checker may alternate)
     if not args.keep_all:  # probe: one pass, first n kept
-        kept, rejects, reasons = skeleton_rounds(llm, rows, args.repair)
+        kept, rejects, reasons = skeleton_rounds(llm, rows, args.repair, args.batch_size)
         by_round = [sum(r["round"] <= i for r in kept) for i in range(args.repair + 1)]
         with open(OUT(args.n) / "skeleton.jsonl", "w") as fh:
             for r in kept[: args.n]:
@@ -300,7 +400,7 @@ def stage_skeleton(args):
             print(f"skeleton: {n_kept} kept >= --max-kept {args.max_kept}; stop", flush=True)
             break
         chunk = todo[c0:c0 + args.chunk]
-        kept, rejects, reasons = skeleton_rounds(llm, chunk, args.repair)
+        kept, rejects, reasons = skeleton_rounds(llm, chunk, args.repair, args.batch_size)
         for name, items in [("skeleton", kept), ("skeleton_rejects", rejects)]:
             with open(OUT(args.n) / f"{name}.jsonl", "a") as fh:
                 for r in items:
@@ -349,30 +449,69 @@ def stage_select(args):
             take[b] = pools[b][:want]
             carry = want - len(take[b])
         chosen = [u for b in take for u in take[b]]
-        with open(OUT(args.n) / f"train_{gen}.jsonl", "w") as fh:
+        with open(OUT(args.n) / f"train_{gen}{args.train_suffix}.jsonl", "w") as fh:
             for u in chosen:
                 fh.write(json.dumps({"instruction": ann[u]["instruction"], "output": ann[u]["output"], "uid": u,
                                      "steps": bucket(sk[u])}, ensure_ascii=False) + "\n")
         summary[gen] = {"annotated": len(ann), "verified_and_label": len(good), "pool_by_steps": {b: len(v) for b, v in pools.items()},
                         "selected": len(chosen), "selected_by_steps": {b: len(v) for b, v in take.items()}, "short_by": carry}
         print(gen, summary[gen])
-    json.dump(summary, open(OUT(args.n) / "select_stats.json", "w"), indent=1)
+    json.dump(summary, open(OUT(args.n) / f"select_stats{args.train_suffix}.json", "w"), indent=1)
 
 
-def write_conv(sk):
+RELATIONS_LINE = ("\nHow the quantities combine (say this in words in the story; never write it as an equation): {rel}\n"
+                  "The problem must ask for exactly this computation, with no extra conditions.")
+
+
+def relations(sk):
+    """The program with each given variable replaced by its phrase: 'army = "50 soldiers" × "ten times larger"; ...'."""
+    ph = {g["var"]: g["phrase"] for g in sk["given"]}
+    out = []
+    for line in sk["program"]:
+        lhs, _, rhs = line.partition("=")
+        rhs = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: f'"{ph[m.group(0)]}"' if m.group(0) in ph else m.group(0), rhs)
+        out.append(f"{lhs.strip()} = {rhs.strip().replace('*', '×').replace('/', '÷')}")
+    return "; ".join(out)
+
+
+def write_conv(sk, with_relations=False):
     phrases = "; ".join(g["phrase"] for g in sk["given"])
-    return [{"role": "user", "content": WRITE_PROMPT.format(setting=sk["setting"], phrases=phrases,
-                                                            question=sk["question"].strip())}]
+    content = WRITE_PROMPT.format(setting=sk["setting"], phrases=phrases, question=sk["question"].strip())
+    if with_relations:
+        content = content.replace("\n\nRules:", RELATIONS_LINE.format(rel=relations(sk)) + "\n\nRules:")
+    return [{"role": "user", "content": content}]
 
 
 def stage_write(args):
     rows = read(OUT(args.n) / "skeleton.jsonl")
-    convs = [write_conv(r["skeleton"]) for r in rows]
+    name = args.gen + (f"_{args.variant}" if args.variant else "")
+    prev = read(OUT(args.n) / f"write_{name}.jsonl") if args.incremental else []
+    if prev:  # --incremental: keep the written questions, write only the new skeletons
+        done = {r["uid"] for r in prev}
+        rows = [r for r in rows if r["uid"] not in done]
+        print(f"write --incremental: {len(prev)} kept, {len(rows)} to write", flush=True)
+    convs = [write_conv(r["skeleton"], args.relations) for r in rows]
     if args.gen == "qwen":
         from llm import HFChat
         gen = HFChat(str(QWEN), batch_size=16)
         outs = gen.chat(convs, max_new_tokens=256, assistant_prefix=WRITE_PREFIX, do_sample=True, **SAMPLING)
         outs = [o.strip() for o in outs]
+    elif args.gen in ("dgemma", "gemma4"):
+        gen = make_lm(args.batch_size, args.gen)
+        if not args.anchor_budget:  # like the Qwen writer: same prompt and prefix, free generation
+            outs = [o.strip() for o in gen.chat(convs, max_new_tokens=256, assistant_prefix=WRITE_PREFIX, do_sample=True)]
+        else:  # Dream-style canvas: given phrases, then the question, anchored; spans share --anchor-budget
+            n_tok = lambda t: len(gen.anchor_ids(t))
+            canv = []
+            for r in rows:
+                texts = [" " + g["phrase"] for g in r["skeleton"]["given"]]
+                if args.anchor_order == "shuffle":
+                    random.Random(r["uid"]).shuffle(texts)
+                span = max(4, args.anchor_budget // (len(texts) + 1))
+                canv.append(anchors.canvas([(t, span) for t in texts] + [(" " + r["skeleton"]["question"].strip(), span)], n_tok))
+            outs = gen.chat(convs, max_new_tokens=256, assistant_prefix=WRITE_PREFIX,
+                            anchors=[a for a, _ in canv], ban=["="])
+            outs = [anchors.clean(o) for o in outs]
     else:
         from dream_chat import DreamChat
         gen = DreamChat(str(DREAM), batch_size=4)
@@ -390,7 +529,9 @@ def stage_write(args):
                            anchors=[canv[i][0] for i in idx], ban=["="], **SAMPLING)
             for i, o in zip(idx, res):
                 outs[i] = anchors.clean(o)
-    with open(OUT(args.n) / f"write_{args.gen}.jsonl", "w") as fh:
+    with open(OUT(args.n) / f"write_{name}.jsonl", "w") as fh:
+        for r in prev:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
         for r, o in zip(rows, outs):
             fh.write(json.dumps({"uid": r["uid"], "question": o, "generator": gen.name}, ensure_ascii=False) + "\n")
     print(f"write {args.gen}: {len(rows)}")
@@ -400,14 +541,23 @@ def stage_annotate(args):
     """PANGEA labeler, one sample per question. --resample R: questions whose label is not the skeleton's
     answer are labeled again, up to R more times, and the first matching solution is kept (rejection
     sampling against the program answer). ``label_first_ok`` records the single-sample result."""
-    from llm import HFChat
     qs = read(OUT(args.n) / f"write_{args.gen}.jsonl")
     sk = {r["uid"]: r for r in read(OUT(args.n) / "skeleton.jsonl")}
+    if args.verified_only:  # label only questions whose independent solve already gives the program answer
+        ver = {v["uid"]: v["solve_answer"] for v in read(OUT(args.n) / f"verify_{args.gen}.jsonl")}
+        ok_v = lambda q: (lambda a, A: a is not None and abs(a - A) <= 1e-4 * max(1, abs(A)))(ver.get(q["uid"]), sk[q["uid"]]["answer"])
+        n0, qs = len(qs), [q for q in qs if ok_v(q)]
+        print(f"annotate --verified-only: {len(qs)} of {n0} verified", flush=True)
+    prev = read(OUT(args.n) / f"annotate_{args.gen}.jsonl") if args.incremental else []
+    if prev:  # --incremental: label only questions without a label row
+        done = {r["uid"] for r in prev}
+        qs = [q for q in qs if q["uid"] not in done]
+        print(f"annotate --incremental: {len(prev)} kept, {len(qs)} to label", flush=True)
     template = (PROMPTS / "gsm8k_annotation.txt").read_text()
-    llm = HFChat(str(QWEN), batch_size=16)
+    llm = check_lm(16 if (CHECK_LM or LM) == "qwen" else args.batch_size)
     label = lambda idx: llm.chat([[{"role": "user", "content": template.format(question=qs[i]["question"])}] for i in idx],
-                                 max_new_tokens=1536, assistant_prefix=PREFIX["annotation"]["gsm8k"], do_sample=True, **SAMPLING)
-    outs = label(range(len(qs)))
+                                 max_new_tokens=TOKS[CHECK_LM or LM]["annotate"], assistant_prefix=PREFIX["annotation"]["gsm8k"], do_sample=True, **SAMPLING)
+    outs = label(range(len(qs))) if qs else []
     ok = lambda i, o: (lambda a: a is not None and abs(a - sk[qs[i]["uid"]]["answer"]) <= 1e-4 * max(1, abs(sk[qs[i]["uid"]]["answer"])))(solved_answer(o))
     first = [ok(i, o) for i, o in enumerate(outs)]
     tries = [1] * len(qs)
@@ -421,6 +571,8 @@ def stage_annotate(args):
                 outs[i] = o
         print(f"annotate {args.gen} resample {t + 1}: {len(bad)} relabeled, {sum(not ok(i, o) for i, o in enumerate(outs))} still wrong", flush=True)
     with open(OUT(args.n) / f"annotate_{args.gen}.jsonl", "w") as fh:
+        for r in prev:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
         for i, (q, o) in enumerate(zip(qs, outs)):
             fh.write(json.dumps({"uid": q["uid"], "instruction": q["question"], "output": o, "label_first_ok": first[i],
                                  "label_tries": tries[i]}, ensure_ascii=False) + "\n")
@@ -474,7 +626,7 @@ def stage_report(args):
 ap = argparse.ArgumentParser()
 ap.add_argument("stage", choices=["skeleton", "write", "annotate", "verify", "report", "select"])
 ap.add_argument("--n", type=int, default=64)
-ap.add_argument("--gen", choices=["qwen", "dream"])
+ap.add_argument("--gen", choices=["qwen", "dream", "dgemma", "gemma4"])
 ap.add_argument("--gens", nargs="+", default=["qwen", "dream"])
 ap.add_argument("--tag", default="", help="output dir suffix: data/synth/skel_<tag>/")
 ap.add_argument("--v2", action="store_true", help="no hidden constants, question >= 4 words, setting grounded in the general example")
@@ -486,13 +638,35 @@ ap.add_argument("--keep-all", action="store_true", help="skeleton: keep every pa
 ap.add_argument("--chunk", type=int, default=512, help="skeleton --keep-all: candidates per chunk")
 ap.add_argument("--batch-size", type=int, default=16, help="skeleton: Qwen batch size")
 ap.add_argument("--max-kept", type=int, default=0, help="skeleton --keep-all: stop once this many skeletons are kept")
+ap.add_argument("--verified-only", action="store_true", help="annotate: only questions that passed verify (run verify first)")
 ap.add_argument("--resample", type=int, default=0, help="annotate: relabel wrong labels up to this many more times")
 ap.add_argument("--size", type=int, default=1000, help="select: rows per generator")
 ap.add_argument("--repair", type=int, default=0, help="repair rounds: failed skeletons go back to Qwen with the failure reason")
 ap.add_argument("--cand", type=int, default=2, help="candidate skeletons per kept row")
 ap.add_argument("--budget", type=int, default=64, help="Dream: canvas tokens shared by the spans between anchors")
+ap.add_argument("--lm", choices=["qwen", "dream", "dgemma", "gemma4"], default="qwen",
+                help="generator: skeletons and their repairs (write: --gen)")
+ap.add_argument("--check-lm", choices=["qwen", "dream", "dgemma", "gemma4"], default=None,
+                help="checker / labeler: consistency solve, annotate, verify (default: --lm)")
+ap.add_argument("--dream-sampling", choices=["low", "pangea"], default="low",
+                help="--lm dream, sampled stages (skeleton, label): low = T 0.2 / top_p 0.95, pangea = T 0.9 / 0.7 / 10")
+ap.add_argument("--dream-steps", type=float, default=1.0, help="--lm dream: diffusion steps per canvas token")
+ap.add_argument("--relations", action="store_true", help="write: state the program's relations (with the phrases) in the prompt")
+ap.add_argument("--anchor-budget", type=int, default=0, help="write --gen dgemma: anchor phrases + question; spans share this many tokens (0 = free)")
+ap.add_argument("--anchor-order", choices=["skeleton", "shuffle"], default="skeleton", help="write --gen dgemma: order of the anchored phrases")
+ap.add_argument("--variant", default="", help="write: output write_<gen>_<variant>.jsonl (verify with --gens <gen>_<variant>)")
+ap.add_argument("--incremental", action="store_true", help="write / verify / annotate: keep existing rows, process only new uids")
+ap.add_argument("--train-suffix", default="", help="select: write train_<gen><suffix>.jsonl (e.g. _n1000)")
+ap.add_argument("--v6", action="store_true", help="v5 + k bounded by the given quantities, procedural questions rejected, story-first feedback")
+ap.add_argument("--lenient-json", action="store_true", help="skeleton: repair trailing commas and a doubled ? in the JSON")
+ap.add_argument("--skel-anchors", action="store_true", help="--lm dream: anchor the skeleton JSON keys on the canvas")
 args = ap.parse_args()
+args.v5 = args.v5 or args.v6
 args.v4 = args.v4 or args.v5
-TAG, V2, V3, V4, V5 = args.tag, args.v2 or args.v3 or args.v4, args.v3 or args.v4, args.v4, args.v5
+LM, SKEL_ANCHORS, LENIENT_JSON, CHECK_LM = args.lm, args.skel_anchors, args.lenient_json, args.check_lm
+if LM == "dream":
+    from pangea_gen import DREAM_SAMPLINGS
+    DREAM_ARGS = dict(steps_ratio=args.dream_steps, sampling=DREAM_SAMPLINGS[args.dream_sampling])
+TAG, V2, V3, V4, V5, V6 = args.tag, args.v2 or args.v3 or args.v4, args.v3 or args.v4, args.v4, args.v5, args.v6
 {"skeleton": stage_skeleton, "write": stage_write, "annotate": stage_annotate, "verify": stage_verify,
  "report": stage_report, "select": stage_select}[args.stage](args)
