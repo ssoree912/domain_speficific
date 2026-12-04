@@ -6,14 +6,14 @@
 #   SPEC="B1:b_rho=0.6" TAG=b1 nohup bash scripts/run_method_1k.sh > logs/method_1k_b1.log 2>&1 &
 #   LM=llada NGEN=1600 KEEP=1100 BS=16 SPEC="llada_B2:b_rho=0.85" TAG=lladab2 ...  (generator LLaDA-8B-Instruct, seed copies
 #   and ill-formed problems filtered out; the labeler stays DiffusionGemma)
-# Students: Llama-3.2-1B, 3 epochs, seeds 42 / 43 / 44, named aug1k_naive<TAG>_gsm8k_n1000_s<seed>. Resumable.
+# Students: Llama-3.2-1B, 3 epochs, seed 43 only (SEEDS to change), named aug1k_naive<TAG>_gsm8k_n1000_s<seed>. Resumable.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 GPY=~/.conda/envs/diffgemma/bin/python
 SPY=~/.conda/envs/future-dllm/bin/python
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 : "${SPEC:?SPEC=NAME:key=val,...}" "${TAG:?TAG=short name}"
-SEEDS="${SEEDS-42 43 44}"  # SEEDS="" = labels only, no students
+SEEDS="${SEEDS-43}"  # one student, seed 43 (2026-12-04); SEEDS="42 43 44" for three, SEEDS="" = labels only
 D="data/synth/aug_naive_$TAG/gsm8k/n1000"
 step() { echo "[$(date '+%F %T')] $*"; }
 lines() { [ -f "$1" ] && wc -l < "$1" || echo 0; }

@@ -12,24 +12,32 @@ def load(name):
     return sorted((json.loads(l) for l in open(fs[-1])), key=lambda r: r['doc_id'])
 
 
-names = sys.argv[1:] or ['naive', 'naivebc1', 'gold', 'evol', 'skel']
+args = sys.argv[1:]
+SEEDS = (42, 43, 44)
+if '--seeds' in args:  # e.g. --seeds 43: one student per set (the default since 2026-12-04); then only items are resampled
+    i = args.index('--seeds')
+    SEEDS = tuple(int(s) for s in args[i + 1].split(','))
+    args = args[:i] + args[i + 2:]
+names = args or ['naive', 'naivebc1', 'gold', 'evol', 'skel']
+S = len(SEEDS)
 C, G = {}, {}
 for m in names:
-    rs = [load((f'gold_gsm8k_n1000_s{s}' if m == 'gold' else f'aug1k_{m}_gsm8k_n1000_s{s}')) for s in (42, 43, 44)]
+    rs = [load((f'gold_gsm8k_n1000_s{s}' if m == 'gold' else f'aug1k_{m}_gsm8k_n1000_s{s}')) for s in SEEDS]
     if any(r is None for r in rs):
         print('missing', m, [r is None for r in rs]); continue
     C[m] = np.array([[r['correct'] for r in rr] for rr in rs], float)
     G[m] = [[r['generation'] for r in rr] for rr in rs]
 N = next(iter(C.values())).shape[1]
-print('| set | s42 | s43 | s44 | mean ± sd | hit 1024 tok (no answer) | "The answer is" | median gen words |')
-print('|---|---|---|---|---|---|---|---|')
+print('| set | ' + ' | '.join(f's{s}' for s in SEEDS) + ' | mean ± sd | hit 1024 tok (no answer) | "The answer is" | median gen words |')
+print('|---|' + '---|' * (S + 4))
 for m in C:
     a = C[m].mean(1) * 100
     gens = [g for gg in G[m] for g in gg]
     words = [len(g.split()) for g in gens]
     ans = np.mean([bool(re.search(r'(?i)the answer is', g)) for g in gens])
     long = np.mean([w > 600 and not re.search(r'(?i)the answer is', g) for g, w in zip(gens, words)])
-    print(f'| {m} | ' + ' | '.join(f'{x:.2f}' for x in a) + f' | {a.mean():.2f} ± {a.std(ddof=1):.2f} | {long:.3f} | {ans:.3f} | {int(np.median(words))} |')
+    sd = f' ± {a.std(ddof=1):.2f}' if S > 1 else ''
+    print(f'| {m} | ' + ' | '.join(f'{x:.2f}' for x in a) + f' | {a.mean():.2f}{sd} | {long:.3f} | {ans:.3f} | {int(np.median(words))} |')
 rng = np.random.default_rng(0)
 
 
@@ -37,13 +45,13 @@ def boot(a, b, B=20000):
     d = np.empty(B)
     for k in range(B):
         it = rng.integers(0, N, N)
-        d[k] = C[a][rng.integers(0, 3, 3)][:, it].mean() - C[b][rng.integers(0, 3, 3)][:, it].mean()
+        d[k] = C[a][rng.integers(0, S, S)][:, it].mean() - C[b][rng.integers(0, S, S)][:, it].mean()
     d *= 100
     return d.mean(), np.percentile(d, 2.5), np.percentile(d, 97.5), (d > 0).mean()
 
 
 print('\npaired bootstrap (items paired, seeds resampled), diff in points [95% CI], P(diff>0)')
-base = 'naive'
+base = names[0]  # the first name is the reference (default 'naive')
 for m in C:
     if m != base:
         mu, lo, hi, p = boot(m, base)

@@ -4,7 +4,7 @@
 # the same as 384/192 at half the time; 256/64: 0.646), loose final-answer parser.
 #   1. label B (seed canvas, rho 0.85)                                   -> logs/llada_only_b2.log
 #   2. B students (3)  ||  label Naive-LLaDA                             -> logs/llada_only_naive.log
-#   3. Naive-LLaDA students (3)  ||  ablation probes (docs 10.10)         -> logs/ablation_probes.log
+#   3. Naive-LLaDA student (seed 43, run_method_1k.sh default)  ||  ablation probes (docs 10.10) -> logs/ablation_probes.log
 #   nohup bash scripts/run_llada_only_step2.sh > logs/llada_only_step2.log 2>&1 &
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"

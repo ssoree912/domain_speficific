@@ -10,9 +10,8 @@
 #   remasking       llada_B2fix   copy repair: llada_B2 with its 27 seed copies rewritten (llada_B2R, made 2026-12-03)
 #                   llada_B2r5    staged release: blocks after the first remask half their kept seed tokens
 #                   llada_B2r10   ... all of them
-#   AR control      AR_qwen_B85   Qwen2.5-7B-Instruct, the same seed with 85% of its words hidden as ___ in the prompt
-#                   AR_qwen_B60   ... 60%
-# Then the report (CPU) -> logs/ablation_probe_report.md
+# No AR (Qwen) control: dropped 2026-12-04, LLaDA only (docs/LLADA_ONLY_PLAN.md).
+# Then the report (CPU, LLaDA sets only) -> logs/ablation_probe_report.md
 #   nohup bash scripts/run_ablation_probes.sh > logs/ablation_probes.log 2>&1 &
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
@@ -33,11 +32,8 @@ $SPY scripts/probes/llada_diversity_methods.py --batch-size 16 \
   --spec "llada_B75:b_rho=0.75" --spec "llada_B95:b_rho=0.95" --spec "llada_B2C:b_rho=0.85,c_lam=10" \
   --spec "llada_Bp:bridge=1,edge_rho=0.5,open_tokens=8" --spec "llada_Bp7:bridge=1,edge_rho=0.7,open_tokens=8" \
   --spec "llada_B2r5:b_rho=0.85,release=0.5" --spec "llada_B2r10:b_rho=0.85,release=1.0"
-step "AR control (Qwen2.5-7B)"
-$SPY scripts/probes/ar_masked_seed_probe.py --lm qwen --name AR_qwen_B85 --rho 0.85
-$SPY scripts/probes/ar_masked_seed_probe.py --lm qwen --name AR_qwen_B60 --rho 0.6
 step "report"
 $EPY scripts/probes/dllm_diversity_methods.py report --show 3 \
-  --only "llada_default,llada_B1,llada_B2,llada_B2fix,llada_B2r5,llada_B2r10,llada_B75,llada_B95,llada_B2C,llada_Bp,llada_Bp7,AR_qwen_B85,AR_qwen_B60,AR_B1,BC1" \
+  --only "llada_default,llada_B1,llada_B2,llada_B2fix,llada_B2r5,llada_B2r10,llada_B75,llada_B95,llada_B2C,llada_Bp,llada_Bp7" \
   > logs/ablation_probe_report.md 2>&1
 step "report exit $?"
