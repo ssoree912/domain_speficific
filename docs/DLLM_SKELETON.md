@@ -902,3 +902,23 @@ dLLM 샘플러에 개입해서 다양성을 끌어낼 수 있는지 시험했다
   - 표현은 질문을 읽는 위치(입력)에서 뽑는다. 차원은 s_j 상위 k개를 쓴다. 비교 대상은 조향 없음, 전체 차원(WDS), CDS.
   - 먼저 라벨 정답률로 비교하고, 그다음 학생으로 비교한다. α와 k는 GSM8K 테스트셋이 아니라 따로 떼어 둔 train 문제로 고른다.
   - 정할 것: 맞힌/틀린 질문을 seed 100개로만 만들지(틀린 것이 12개 안팎), GSM8K train에서 더 가져올지
+
+### 10.13 일반 텍스트 소재 + seed (ablation 4, 2026-12-04 구현)
+- **생각:** 일반 텍스트(CoT-Collection)에서 이야기 소재를, seed에서 문제 형식을 가져온다. PANGEA처럼 일반 자료와 도메인 seed를 함께 쓰되, seed를 프롬프트가 아니라 생성 캔버스에 깐다.
+- **연구 질문:** 같은 소재와 같은 seed D에서, seed를 프롬프트 예시로 보여 주는 것(①)보다 캔버스에 까는 것(② B식, ③ 뼈대)이 소재를 살린 정확하고 다양한 문제를 더 많이 만드는가.
+- **배경 측정 (B 1,100개, 2026-12-04):** B의 남은 쏠림은 같은 캔버스 seed에서 나온 형제 문제끼리 닮는 것이다.
+  - Vendi: seed 100개 25.2, Naive-LLaDA 19.4, B 34.3, 실제 1,100개 42.6
+  - 형제 문제끼리 cos 0.561, 다른 seed에서 나온 문제끼리 0.419, 실제 문제끼리 0.398
+  - B 문제의 60%는 가장 가까운 seed가 자기 캔버스 seed다.
+- **구현:**
+  - 소재 배정: `scripts/probes/material_plan.py`
+    - 서술문 18,823건(24개 과제)을 고르고, uid마다 한 건씩 중복 없이 배정한다.
+    - 90단어 안에서 문장 단위로 자른다.
+  - 생성: `llada_diversity_methods.py`에 `mat`, `seed_prompt`, `skel`, `skel_keep` 키를 추가했다(`MATERIAL` 프롬프트, `skeleton_canvas`).
+  - 측정: `scripts/probes/material_report.py`(소재 반영, seed D 잔존), `scripts/probes/material_label_check.py`(LLaDA 두 번 풀기 일치도)
+  - 실행: `scripts/run_material_probes.sh` (ablation 프로브가 끝나면 자동 시작). 결과는 `logs/material_probe_report.md`
+- **조건과 우연 수준:** 조건은 `docs/LLADA_ONLY_PLAN.md` 3절 "소재 + seed 실험"에 있다.
+  - 소재를 보지 않은 B(`llada_B2`)를 같은 uid의 소재와 비교한 우연 수준은 다음과 같다.
+    - 소재 단어 비율 0.011
+    - 소재 단어 2개 이상 0.02
+    - seed D 이야기 잔존 0.376

@@ -19,8 +19,18 @@ repair late) has no counterpart here without a remasking sampler, and only these
   C         while the first block is decoded, content tokens lose lam x their frequency among the problems
             already made (earlier rows: their current guess; earlier batches: their output), as logits
 
+Material + seed (docs 10.13): general text gives the story, a seed the problem form. mat=1 puts the uid's passage
+from material_plan.py in the prompt (MATERIAL) and asks for a problem set in its situation; the seed D (the same
+other seed as B) then goes either
+  seed_prompt=1   into the prompt as a fourth example, canvas all [MASK]                       (arm 1, llada_M1)
+  b_rho=0.85      onto the canvas as in B, 15% of its tokens kept                              (arm 2, llada_M2)
+  skel=1          onto the canvas as a skeleton: only structure words (STRUCT: function words, quantity words,
+                  units) and punctuation kept, every name, noun, verb and number masked, so the story slots are
+                  open for the passage (skeleton_canvas; skel_keep < 1 also masks some structure words)  (arm 3)
+
   ~/.conda/envs/future-dllm/bin/python scripts/probes/llada_diversity_methods.py --spec llada_default: \
       --spec llada_B1:b_rho=0.6 --spec llada_C2:c_lam=10
+  ... --spec "llada_M1:mat=1,seed_prompt=1" --spec "llada_M2:mat=1,b_rho=0.85" --spec "llada_M3:mat=1,skel=1"
 Output: data/synth/probe_methods/gsm8k/<name>.jsonl (the report of dllm_diversity_methods.py reads it)."""
 import argparse, difflib, json, random, re, sys, time
 from pathlib import Path
@@ -80,6 +90,70 @@ def bridge_canvas(tok, question, mask_id, gen_length, edge_rho, open_tokens, rng
     return ids[: gen_length - 8]
 
 
+MATERIAL = """Here are examples of grade-school math word problems:
+
+{examples}
+
+Here is a passage on another topic:
+\"\"\"
+{material}
+\"\"\"
+
+Write one new grade-school math word problem in the same style and of similar difficulty, set in the situation of
+the passage: use its people, places, objects or events. Do not copy the passage. It must be different from the
+examples, state every number it needs, and have a single numeric answer.
+Output only the problem."""
+MATERIAL_PLAN = ROOT / "data" / "synth" / "probe_methods" / "material_plan.jsonl"
+
+
+def source_seed(r, seeds):
+    """The other seed D of a prompt (not among its three examples): B's canvas seed, the same for every arm."""
+    return random.Random(r["uid"]).choice([q for q in seeds if q["id"] not in r["seed_ids"]])
+
+
+def material_convs(rows, seeds, seed_prompt):
+    """The prompts with the uid's general passage (material_plan.py); seed_prompt: seed D as Example 4."""
+    plan = {p["uid"]: p for p in read(MATERIAL_PLAN)}
+    missing = [r["uid"] for r in rows if r["uid"] not in plan]
+    assert not missing, f"no material for {len(missing)} uids (run material_plan.py --n {len(rows)})"
+    by_id = {s["id"]: s for s in seeds}
+    convs = []
+    for r in rows:
+        ex = [by_id[i]["question"] for i in r["seed_ids"]] + ([source_seed(r, seeds)["question"]] if seed_prompt else [])
+        convs.append([{"role": "user", "content": MATERIAL.format(
+            examples="\n\n".join(f"Example {k + 1}: {q}" for k, q in enumerate(ex)), material=plan[r["uid"]]["material"])}])
+    return convs, {r["uid"]: plan[r["uid"]]["dg_id"] for r in rows}
+
+
+# structure words kept on a skeleton canvas: function words, question / quantity words, common units
+STRUCT = set("""a an the and or but if then so of to in on at for from with by as into onto per each every all some any no
+not is are was were be been being am has have had do does did will would can could should may might must there here
+he she it they we you i his her its their our your my him them us me this that these those which who whom whose what
+when where how many much more less fewer than times twice half total left remaining rest other another same both
+either altogether together equally among between after before during while until again also only just about over
+under than up down out off away back still yet already now then first second third last next
+dollar dollars cent cents percent hour hours minute minutes second seconds day days week weeks month months year years
+""".split())
+_WORDS = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?|\d[\d,.]*")
+
+
+def skeleton_canvas(tok, question, mask_id, gen_length, keep_p, rng):
+    """Arm 3: the seed's form without its story. A token stays only when all its characters belong to kept
+    structure words (STRUCT, each kept with probability keep_p) or punctuation; names, nouns, verbs, adjectives and
+    every number are masked. Needs a fast tokenizer (offsets)."""
+    keep = [not (c.isalnum() or c.isspace()) for c in question]
+    for m in _WORDS.finditer(question):
+        ok = m.group().lower() in STRUCT and rng.random() < keep_p
+        for i in range(m.start(), m.end()):
+            keep[i] = ok
+    enc = tok(question, add_special_tokens=False, return_offsets_mapping=True)
+    ids = []
+    for t, (s, e) in zip(enc["input_ids"], enc["offset_mapping"]):
+        core = [i for i in range(s, e) if not question[i].isspace()]
+        ids.append(t if core and all(keep[i] for i in core) else mask_id)
+    return ids[: gen_length - 8]
+
+
 def repair_canvas(tok, question, seed_q, content, mask_id, min_run=2, max_len=120):
     """Copy repair: mask the content words and numbers that the copy shares with its seed (difflib token runs of
     >= min_run), each banned from taking back its old token; function words and everything else stay."""
@@ -125,6 +199,13 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                 src = random.Random(r["uid"]).choice([q for q in seeds if q["id"] not in r["seed_ids"]])
                 ids = bridge_canvas(tok, src["question"], mask_id, gen_length, a.edge_rho, a.open_tokens, rng)
                 x[r_, plen:plen + len(ids)] = torch.tensor(ids, device="cuda")
+                src_ids.append(src["id"])
+        elif getattr(a, "skel", 0):  # arm 3: the seed's skeleton (structure words), its story and numbers masked
+            for r_, r in enumerate(rows[s:s + a.batch_size]):
+                src = source_seed(r, seeds)
+                ids = skeleton_canvas(tok, src["question"], mask_id, gen_length, a.skel_keep, rng)
+                x[r_, plen:plen + len(ids)] = torch.tensor(ids, device="cuda")
+                seed_pos[r_, plen:plen + len(ids)] = torch.tensor([t != mask_id for t in ids], device="cuda")
                 src_ids.append(src["id"])
         elif a.b_rho is not None:  # B: another seed problem, a fraction rho masked
             for r_, r in enumerate(rows[s:s + a.batch_size]):
@@ -222,19 +303,25 @@ def main():
     for sp in args.spec:
         name, _, kv = sp.partition(":")
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
-                               bridge=0, edge_rho=0.5, open_tokens=8, release=0.0)
+                               bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
+                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
-            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens") else float(v_))
+            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel") else float(v_))
         path = Path(args.out) if args.out else OUT / f"{name}.jsonl"
         if len(read(path)) >= (1 if args.out else len(rows)):
             print(f"{name}: already there ({path})")
             continue
-        outs, src, sec = generate(llm, convs, rows, seeds, a)
+        convs_, dg = (material_convs(rows, seeds, a.seed_prompt) if a.mat else (convs, {}))
+        outs, src, sec = generate(llm, convs_, rows, seeds, a)
+        if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
+            src = [source_seed(r, seeds)["id"] for r in rows]
         recs = [{"uid": r["uid"], "seed_ids": r["seed_ids"], "question": unecho(clean(o)), "method": name,
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
-                            "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release},
-                 "source_seed": src[i] if src else None, "seconds": round(sec, 2), "generator": "llada"}
+                            "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
+                            "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep},
+                 "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
+                 "seconds": round(sec, 2), "generator": "llada"}
                 for i, (r, o) in enumerate(zip(rows, outs))]
         if args.out:  # training data: drop empty, duplicate and seed-copy questions
             seen = {s["question"].strip().lower() for s in seeds}
