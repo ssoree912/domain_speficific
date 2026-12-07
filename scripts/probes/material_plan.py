@@ -12,7 +12,15 @@ squad, boolq, quartz, task_master, cosmos_qa, race, ...). The pool is shuffled o
 i, so no passage is used twice. Passages are cut to --max-words at a sentence end.
 
   /root/.venvs/embed/bin/python scripts/probes/material_plan.py --n 1600
-Output: data/synth/probe_methods/material_plan.jsonl  {uid, dg_id, task, material}"""
+Output: data/synth/probe_methods/material_plan.jsonl  {uid, dg_id, task, material}
+
+--select profile (2026-12-07): random passages were mostly science / history (an endotherm, Islamic architecture), and
+the seed-canvas arm used the passage in only 26% of its problems. PANGEA picks general data by a domain profile; here
+the profile is the 100 GSM8K seeds. Each passage is scored by its mean cosine to its 5 nearest seeds (all-mpnet-base-v2,
+the passage cut as used); passages within cosine --max-test-sim of a GSM8K test question are dropped (no test
+leakage). The top 2 x --n passages are kept and shuffled (seed 0) so the pool is not only the most seed-like ones;
+uid i gets passage i.
+Output: data/synth/probe_methods/material_plan_profile.jsonl  {uid, dg_id, task, material, score}"""
 import argparse, json, random, re
 from pathlib import Path
 
@@ -45,22 +53,49 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=1600, help="uids naive-00000 ... (the 1k runs use 1,600 prompts)")
     ap.add_argument("--max-words", type=int, default=90)
-    ap.add_argument("--out", default=str(ROOT / "data/synth/probe_methods/material_plan.jsonl"))
+    ap.add_argument("--select", choices=["random", "profile"], default="random")
+    ap.add_argument("--max-test-sim", type=float, default=0.7, help="profile: drop passages this close to a GSM8K test question")
+    ap.add_argument("--out", default="")
     args = ap.parse_args()
+    out = args.out or str(ROOT / "data/synth/probe_methods" / ("material_plan.jsonl" if args.select == "random"
+                                                                 else "material_plan_profile.jsonl"))
     df = pd.read_parquet(ROOT / "data/general/cot_collection/filtered.parquet", columns=["id", "source", "task"])
     w = df.source.str.split().str.len()
     keep = (w.between(30, 140) & ~df.source.str.contains(INSTR) & df.source.str.contains(r"[.!]", regex=True)
             & df.source.map(str.isascii))
     pool = df[keep].sort_values("id").reset_index(drop=True)
-    order = list(range(len(pool)))
-    random.Random(0).shuffle(order)
     print(f"general pool: {len(pool)} of {len(df)} passages, {pool.task.nunique()} tasks")
-    with open(args.out, "w") as fh:
+    mats = [cut(s, args.max_words) for s in pool.source]
+    score = [None] * len(pool)
+    if args.select == "random":
+        order = list(range(len(pool)))
+        random.Random(0).shuffle(order)
+    else:
+        import numpy as np
+        from sentence_transformers import SentenceTransformer
+        model = SentenceTransformer(str(ROOT / "model" / "all-mpnet-base-v2"))
+        enc = lambda xs: model.encode(xs, batch_size=128, normalize_embeddings=True, show_progress_bar=False)
+        seeds = [json.loads(l)["question"] for l in open(ROOT / "data/seeds/gsm8k.jsonl")]
+        test = pd.read_parquet(ROOT / "data/eval/gsm8k/test.parquet").question.tolist()
+        E, Es, Et = enc(mats), enc(seeds), enc(test)
+        top5 = np.sort(E @ Es.T, axis=1)[:, -5:].mean(1)
+        leak = (E @ Et.T).max(1) > args.max_test_sim
+        print(f"profile: {leak.sum()} passages within cosine {args.max_test_sim} of a GSM8K test question dropped")
+        ranked = [i for i in np.argsort(-top5) if not leak[i]][: 2 * args.n]
+        print(f"profile score: all {top5.mean():.3f}, kept {top5[ranked].mean():.3f} (min {top5[ranked].min():.3f})")
+        order = list(ranked)
+        random.Random(0).shuffle(order)
+        score = top5.tolist()
+    with open(out, "w") as fh:
         for i in range(args.n):
-            r = pool.iloc[order[i]]
-            fh.write(json.dumps({"uid": f"naive-{i:05d}", "dg_id": r.id, "task": r.task,
-                                 "material": cut(r.source, args.max_words)}, ensure_ascii=False) + "\n")
-    print(f"material plan: {args.n} uids -> {args.out}")
+            j = order[i]
+            r = pool.iloc[j]
+            fh.write(json.dumps({"uid": f"naive-{i:05d}", "dg_id": r.id, "task": r.task, "material": mats[j],
+                                 **({"score": round(score[j], 4)} if score[j] is not None else {})},
+                                ensure_ascii=False) + "\n")
+    tasks = pd.Series([pool.task.iloc[order[i]] for i in range(args.n)]).value_counts()
+    print("tasks:", ", ".join(f"{t} {c}" for t, c in tasks.head(8).items()))
+    print(f"material plan ({args.select}): {args.n} uids -> {out}")
 
 
 main()

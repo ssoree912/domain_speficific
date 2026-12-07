@@ -43,7 +43,9 @@ def grams(text, n=4):
 
 def main():
     names = sys.argv[1:] or ["llada_B2", "llada_M1", "llada_M2", "llada_M3"]
-    plan = {p["uid"]: p["material"] for p in read(OUT.parent / "material_plan.jsonl")}
+    # each set's own passages: params.mplan 0 = random plan, 1 = profile plan (material_plan.py --select profile)
+    plans = {k: {p["uid"]: p["material"] for p in read(OUT.parent / f)}
+             for k, f in ((0, "material_plan.jsonl"), (1, "material_plan_profile.jsonl"))}
     seeds = {s["id"]: s["question"] for s in read(ROOT / "data/seeds/gsm8k.jsonl")}
     print("Echo: >= half of the problem's word 4-grams are in the passage (the passage copied, not a new problem).\n"
           "Material share, uses material and seed-D share are over the problems that are not echoes.\n")
@@ -54,6 +56,7 @@ def main():
         if not rows:
             print(f"| {name} | missing | | | | | |")
             continue
+        plan = plans[(rows[0].get("params") or {}).get("mplan", 0)]
         ms, use, ss, nw, echo = [], [], [], [], 0
         for r in rows:
             q = words(r["question"])
@@ -75,6 +78,7 @@ def main():
     # three examples per set, with the passage
     for name in names:
         rows = [r for r in read(OUT / f"{name}.jsonl") if r.get("question")][:3]
+        plan = plans[(rows[0].get("params") or {}).get("mplan", 0)] if rows else {}
         print(f"\n### {name}")
         for r in rows:
             print(f"- passage: {plan.get(r['uid'], '')[:160]}...\n  problem: {r['question'][:300]}")

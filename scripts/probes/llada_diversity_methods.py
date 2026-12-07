@@ -104,6 +104,9 @@ the passage: use its people, places, objects or events. Do not copy the passage.
 examples, state every number it needs, and have a single numeric answer.
 Output only the problem."""
 MATERIAL_PLAN = ROOT / "data" / "synth" / "probe_methods" / "material_plan.jsonl"
+# spec key mplan: 0 = random passages (material_plan.py), 1 = passages chosen by closeness to the GSM8K seeds
+# (material_plan.py --select profile, PANGEA-style profile selection)
+MATERIAL_PLANS = {0: MATERIAL_PLAN, 1: MATERIAL_PLAN.with_name("material_plan_profile.jsonl")}
 
 
 def source_seed(r, seeds):
@@ -111,9 +114,9 @@ def source_seed(r, seeds):
     return random.Random(r["uid"]).choice([q for q in seeds if q["id"] not in r["seed_ids"]])
 
 
-def material_convs(rows, seeds, seed_prompt):
+def material_convs(rows, seeds, seed_prompt, plan_path=MATERIAL_PLAN):
     """The prompts with the uid's general passage (material_plan.py); seed_prompt: seed D as Example 4."""
-    plan = {p["uid"]: p for p in read(MATERIAL_PLAN)}
+    plan = {p["uid"]: p for p in read(plan_path)}
     missing = [r["uid"] for r in rows if r["uid"] not in plan]
     assert not missing, f"no material for {len(missing)} uids (run material_plan.py --n {len(rows)})"
     by_id = {s["id"]: s for s in seeds}
@@ -290,6 +293,8 @@ def main():
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--model", default=str(ROOT / "model" / "LLaDA-8B-Instruct"))
     ap.add_argument("--out", default="", help="one spec: write training questions here, deduplicated (aug_* questions.jsonl format)")
+    ap.add_argument("--start", type=int, default=0, help="generate only prompts start..n-1 (e.g. more B data past the "
+                    "1,600 prompts a 1k run used: --start 1600 --n 3200)")
     ap.add_argument("--repair", default="", help="copy repair of these seed copies (filter_questions.py --copies-out); "
                     "one spec (its temp), output --out or <name>.jsonl")
     args = ap.parse_args()
@@ -298,28 +303,30 @@ def main():
     rows, convs, clean, seeds = prompts(args.n)
     if args.n > len(rows):
         rows, convs = more_prompts(rows, convs, seeds, args.n)
+    rows, convs = rows[args.start:], convs[args.start:]
     from llada_chat import LLaDAChat
     llm = LLaDAChat(args.model, batch_size=args.batch_size)
     for sp in args.spec:
         name, _, kv = sp.partition(":")
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
                                bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
-                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0)
+                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
-            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel") else float(v_))
+            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan") else float(v_))
         path = Path(args.out) if args.out else OUT / f"{name}.jsonl"
         if len(read(path)) >= (1 if args.out else len(rows)):
             print(f"{name}: already there ({path})")
             continue
-        convs_, dg = (material_convs(rows, seeds, a.seed_prompt) if a.mat else (convs, {}))
+        convs_, dg = (material_convs(rows, seeds, a.seed_prompt, MATERIAL_PLANS[a.mplan]) if a.mat else (convs, {}))
         outs, src, sec = generate(llm, convs_, rows, seeds, a)
         if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
             src = [source_seed(r, seeds)["id"] for r in rows]
         recs = [{"uid": r["uid"], "seed_ids": r["seed_ids"], "question": unecho(clean(o)), "method": name,
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
-                            "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep},
+                            "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep,
+                            "mplan": a.mplan},
                  "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
                  "seconds": round(sec, 2), "generator": "llada"}
                 for i, (r, o) in enumerate(zip(rows, outs))]

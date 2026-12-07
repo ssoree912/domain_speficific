@@ -40,7 +40,9 @@ names = args or ['naive', 'naivebc1', 'gold', 'evol', 'skel']
 S = len(SEEDS)
 C, G = {}, {}
 for m in names:
-    rs = [load((f'gold_gsm8k_n1000_s{s}' if m == 'gold' else f'aug1k_{m}_gsm8k_n1000_s{s}')) for s in SEEDS]
+    # 'gold', a method tag (aug1k_<tag>_...), or a full student name with {s} for the seed (e.g. S1_seed100_gsm8k_s{s})
+    rs = [load(m.format(s=s) if '{s}' in m else f'gold_gsm8k_n1000_s{s}' if m == 'gold' else f'aug1k_{m}_gsm8k_n1000_s{s}')
+          for s in SEEDS]
     if any(r is None for r in rs):
         print('missing', m, [r is None for r in rs]); continue
     C[m] = np.array([[r['correct'] for r in rr] for rr in rs], float)
