@@ -7,7 +7,8 @@
 #   3. profile    128-prompt probes with passages chosen by closeness to the GSM8K seeds (material_plan.py --select
 #                 profile): M2p (seed canvas, rho 0.85), M2p95 (rho 0.95, more room for the passage), M1p (seed in the
 #                 prompt); report with the filtered-set metrics and label steps (difficulty)  -> logs/material_profile_report.md
-# 1 runs after S1 (run_s1_seed_only.sh); then 2 and 3 run side by side on the GPU.
+# 1 runs after S1 (run_s1_seed_only.sh); then 3, then 2, one at a time: two LLaDA jobs side by side on the GB10 ran
+# at 35 s per problem each against 13 s alone (2026-12-07), slower in total. PART=mix|probes|b2k runs one part.
 #   nohup bash scripts/run_scale_2k.sh > logs/scale_2k.log 2>&1 &
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
@@ -53,12 +54,15 @@ EOF
 B1K=data/synth/aug_naive_lladab2/gsm8k/n1000/train.jsonl
 M1K=data/synth/aug_naive_lladam2/gsm8k/n1000/train.jsonl
 
+PART="${PART:-all}"
 # 1. mix 2k (after S1)
+mix() {
 while pgrep -f "[r]un_s1_seed_only.sh" >/dev/null; do sleep 60; done
 step "1. mix 2k: B 1k + M2 1k"
 MIX=data/synth/mix_lladab2_lladam2/gsm8k/n2000/train.jsonl
 [ -s "$MIX" ] || concat "$MIX" "$B1K" "$M1K"
 train_eval aug2k_lladab2m2_gsm8k_n2000_s43 "$MIX" 43 || step "mix 2k failed"
+}
 
 # 2. B 2k control
 b2k() {
@@ -102,8 +106,7 @@ probes() {
   step "3. done -> $REPORT"
 }
 
-b2k > logs/scale_b2k.log 2>&1 & P2=$!
-probes > logs/material_profile_probes.log 2>&1 & P3=$!
-wait $P3; step "3. probes exit $?"
-wait $P2; step "2. B 2k exit $?"
+case "$PART" in all|mix) mix ;; esac
+case "$PART" in all|probes) probes >> logs/material_profile_probes.log 2>&1; step "3. probes exit $?" ;; esac
+case "$PART" in all|b2k) b2k >> logs/scale_b2k.log 2>&1; step "2. B 2k exit $?" ;; esac
 step done
