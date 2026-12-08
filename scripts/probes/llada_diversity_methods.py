@@ -56,6 +56,17 @@ def unecho(q):
     return _ECHO.sub("", q).strip()
 
 
+_SOLUTION = re.compile(r"\?(?=[ \t]*\n|\s*(?:\**\s*)?(?:solve|solution|answer|steps?|to solve|calculation|first)\b)", re.I)
+
+
+def cut_solution(q):
+    """With the multi-step instruction (hard=1) LLaDA often writes a plan or the answer after the question
+    ("...left?\\n\\nSteps to solve:\\n1. Calculate ...", 21 of 128 on 2026-12-08, 4 without it): keep the text up to
+    the first question mark that a line break or a solution word follows."""
+    m = _SOLUTION.search(q)
+    return q[: m.start() + 1] if m else q
+
+
 def content_mask(tok, n):
     m = torch.zeros(n)
     for i in range(min(n, len(tok))):
@@ -333,7 +344,7 @@ def main():
         outs, src, sec = generate(llm, convs_, rows, seeds, a)
         if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
             src = [source_seed(r, seeds)["id"] for r in rows]
-        recs = [{"uid": r["uid"], "seed_ids": r["seed_ids"], "question": unecho(clean(o)), "method": name,
+        recs = [{"uid": r["uid"], "seed_ids": r["seed_ids"], "question": cut_solution(unecho(clean(o))), "method": name,
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
                             "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep,
