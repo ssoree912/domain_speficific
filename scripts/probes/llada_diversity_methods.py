@@ -27,6 +27,8 @@ other seed as B) then goes either
   skel=1          onto the canvas as a skeleton: only structure words (STRUCT: function words, quantity words,
                   units) and punctuation kept, every name, noun, verb and number masked, so the story slots are
                   open for the passage (skeleton_canvas; skel_keep < 1 also masks some structure words)  (arm 3)
+mplan=1 takes the passages chosen by closeness to the seeds (material_plan.py --select profile); hard=1 asks for a
+problem that needs at least three calculation steps (MATERIAL_HARD), since passage problems came out easier than B's.
 
   ~/.conda/envs/future-dllm/bin/python scripts/probes/llada_diversity_methods.py --spec llada_default: \
       --spec llada_B1:b_rho=0.6 --spec llada_C2:c_lam=10
@@ -103,7 +105,12 @@ Write one new grade-school math word problem in the same style and of similar di
 the passage: use its people, places, objects or events. Do not copy the passage. It must be different from the
 examples, state every number it needs, and have a single numeric answer.
 Output only the problem."""
-MATERIAL_PLAN = ROOT / "data" / "synth" / "probe_methods" / "material_plan.jsonl"
+# spec key hard=1: problems made from a passage are easier than B's (more solutions with <= 2 calculation lines,
+# docs/LLADA_ONLY_PLAN.md 3, 2026-12-07), so ask for a multi-step problem
+MATERIAL_HARD = MATERIAL.replace("have a single numeric answer.", "have a single numeric answer. Solving it must take "
+                                 "at least three calculation steps, each using the result of an earlier step.")
+assert MATERIAL_HARD != MATERIAL
+MATERIAL_PLAN =ROOT / "data" / "synth" / "probe_methods" / "material_plan.jsonl"
 # spec key mplan: 0 = random passages (material_plan.py), 1 = passages chosen by closeness to the GSM8K seeds
 # (material_plan.py --select profile, PANGEA-style profile selection)
 MATERIAL_PLANS = {0: MATERIAL_PLAN, 1: MATERIAL_PLAN.with_name("material_plan_profile.jsonl")}
@@ -114,8 +121,10 @@ def source_seed(r, seeds):
     return random.Random(r["uid"]).choice([q for q in seeds if q["id"] not in r["seed_ids"]])
 
 
-def material_convs(rows, seeds, seed_prompt, plan_path=MATERIAL_PLAN):
-    """The prompts with the uid's general passage (material_plan.py); seed_prompt: seed D as Example 4."""
+def material_convs(rows, seeds, seed_prompt, plan_path=MATERIAL_PLAN, hard=0):
+    """The prompts with the uid's general passage (material_plan.py); seed_prompt: seed D as Example 4;
+    hard: ask for at least three calculation steps (MATERIAL_HARD)."""
+    template = MATERIAL_HARD if hard else MATERIAL
     plan = {p["uid"]: p for p in read(plan_path)}
     missing = [r["uid"] for r in rows if r["uid"] not in plan]
     assert not missing, f"no material for {len(missing)} uids (run material_plan.py --n {len(rows)})"
@@ -123,7 +132,7 @@ def material_convs(rows, seeds, seed_prompt, plan_path=MATERIAL_PLAN):
     convs = []
     for r in rows:
         ex = [by_id[i]["question"] for i in r["seed_ids"]] + ([source_seed(r, seeds)["question"]] if seed_prompt else [])
-        convs.append([{"role": "user", "content": MATERIAL.format(
+        convs.append([{"role": "user", "content": template.format(
             examples="\n\n".join(f"Example {k + 1}: {q}" for k, q in enumerate(ex)), material=plan[r["uid"]]["material"])}])
     return convs, {r["uid"]: plan[r["uid"]]["dg_id"] for r in rows}
 
@@ -310,15 +319,17 @@ def main():
         name, _, kv = sp.partition(":")
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
                                bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
-                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0)
+                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
-            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan") else float(v_))
+            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard")
+                    else float(v_))
         path = Path(args.out) if args.out else OUT / f"{name}.jsonl"
         if len(read(path)) >= (1 if args.out else len(rows)):
             print(f"{name}: already there ({path})")
             continue
-        convs_, dg = (material_convs(rows, seeds, a.seed_prompt, MATERIAL_PLANS[a.mplan]) if a.mat else (convs, {}))
+        convs_, dg = (material_convs(rows, seeds, a.seed_prompt, MATERIAL_PLANS[a.mplan], a.hard) if a.mat
+                      else (convs, {}))
         outs, src, sec = generate(llm, convs_, rows, seeds, a)
         if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
             src = [source_seed(r, seeds)["id"] for r in rows]
@@ -326,7 +337,7 @@ def main():
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
                             "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep,
-                            "mplan": a.mplan},
+                            "mplan": a.mplan, "hard": a.hard},
                  "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
                  "seconds": round(sec, 2), "generator": "llada"}
                 for i, (r, o) in enumerate(zip(rows, outs))]
