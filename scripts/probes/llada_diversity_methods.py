@@ -344,7 +344,9 @@ def main():
         outs, src, sec = generate(llm, convs_, rows, seeds, a)
         if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
             src = [source_seed(r, seeds)["id"] for r in rows]
-        recs = [{"uid": r["uid"], "seed_ids": r["seed_ids"], "question": cut_solution(unecho(clean(o))), "method": name,
+        # cut_solution with hard=1 only: B was made without it (8 of 128 tails), and more B must stay the same method
+        tidy = (lambda q: cut_solution(unecho(clean(q)))) if a.hard else (lambda q: unecho(clean(q)))
+        recs = [{"uid": r["uid"], "seed_ids": r["seed_ids"], "question": tidy(o), "method": name,
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
                             "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep,

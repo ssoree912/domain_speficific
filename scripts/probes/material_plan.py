@@ -55,6 +55,9 @@ def main():
     ap.add_argument("--max-words", type=int, default=90)
     ap.add_argument("--select", choices=["random", "profile"], default="random")
     ap.add_argument("--max-test-sim", type=float, default=0.7, help="profile: drop passages this close to a GSM8K test question")
+    ap.add_argument("--pool-n", type=int, default=0,
+                    help="profile: the top 2 x pool-n passages are shuffled (seed 0) for the first uids and the next ones "
+                         "(seed 1) for the rest, so --n 4200 --pool-n 1600 extends the 1,600-uid plan and keeps its uids")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     out = args.out or str(ROOT / "data/synth/probe_methods" / ("material_plan.jsonl" if args.select == "random"
@@ -81,10 +84,14 @@ def main():
         top5 = np.sort(E @ Es.T, axis=1)[:, -5:].mean(1)
         leak = (E @ Et.T).max(1) > args.max_test_sim
         print(f"profile: {leak.sum()} passages within cosine {args.max_test_sim} of a GSM8K test question dropped")
-        ranked = [i for i in np.argsort(-top5) if not leak[i]][: 2 * args.n]
-        print(f"profile score: all {top5.mean():.3f}, kept {top5[ranked].mean():.3f} (min {top5[ranked].min():.3f})")
-        order = list(ranked)
-        random.Random(0).shuffle(order)
+        ranked = [i for i in np.argsort(-top5) if not leak[i]]
+        P = args.pool_n or args.n
+        head, tail = list(ranked[: 2 * P]), list(ranked[2 * P: 2 * P + 2 * max(0, args.n - 2 * P)])
+        random.Random(0).shuffle(head)
+        random.Random(1).shuffle(tail)
+        order = head + tail
+        used = order[: args.n]
+        print(f"profile score: all {top5.mean():.3f}, used {top5[used].mean():.3f} (min {top5[used].min():.3f})")
         score = top5.tolist()
     with open(out, "w") as fh:
         for i in range(args.n):
