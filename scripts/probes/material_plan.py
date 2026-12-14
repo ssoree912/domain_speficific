@@ -58,8 +58,14 @@ def main():
     ap.add_argument("--pool-n", type=int, default=0,
                     help="profile: the top 2 x pool-n passages are shuffled (seed 0) for the first uids and the next ones "
                          "(seed 1) for the rest, so --n 4200 --pool-n 1600 extends the 1,600-uid plan and keeps its uids")
+    ap.add_argument("--extend", default="",
+                    help="profile: keep this plan's uids as they are and add uids up to --n: the next (new uids) unused "
+                         "passages by profile rank, shuffled (seed 2) so every new chunk gets the same mix (10k "
+                         "scaling, 2026-12-14). No 2x margin here: 2 x 6,500 would reach nearly the whole remaining "
+                         "pool, mean profile score 0.177, below the pool's 0.206")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    assert not args.extend or args.select == "profile", "--extend works on a profile plan"
     out = args.out or str(ROOT / "data/synth/probe_methods" / ("material_plan.jsonl" if args.select == "random"
                                                                  else "material_plan_profile.jsonl"))
     df = pd.read_parquet(ROOT / "data/general/cot_collection/filtered.parquet", columns=["id", "source", "task"])
@@ -90,7 +96,19 @@ def main():
         random.Random(0).shuffle(head)
         random.Random(1).shuffle(tail)
         order = head + tail
+        if args.extend:
+            old = [json.loads(l) for l in open(args.extend)]
+            row = {d: i for i, d in enumerate(pool.id)}
+            order = [row[p["dg_id"]] for p in old]
+            taken = set(order)
+            more = [i for i in ranked if i not in taken][: args.n - len(old)]
+            random.Random(2).shuffle(more)
+            order += more
+            print(f"extend: {len(old)} uids kept, {len(more)} added: the next unused by rank")
+            for a, b in [(0, len(old)), (len(old), args.n)]:
+                print(f"  uids {a}-{b - 1}: mean profile score {top5[order[a:b]].mean():.3f}")
         used = order[: args.n]
+        assert len(set(used)) == args.n, "a passage is used twice"
         print(f"profile score: all {top5.mean():.3f}, used {top5[used].mean():.3f} (min {top5[used].min():.3f})")
         score = top5.tolist()
     with open(out, "w") as fh:
