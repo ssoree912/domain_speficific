@@ -8,19 +8,17 @@ import numpy as np, pandas as pd
 from sentence_transformers import SentenceTransformer
 ROOT = "/workspace/domain/domain_speficific"
 read = lambda p: [json.loads(l) for l in open(p)]
-TAGS = {"B1": "lladab2", "B2": "lladab2x", "B3": "lladab2x3", "B4": "lladab2x4", "B5": "lladab2x5",
-        "H1": "lladam2p95h", "H2": "lladam2p95hx2", "H3": "lladam2p95hx3"}
+# B chunks 1-10 (lladab2, lladab2x, lladab2x3 ... x10), M2p95h chunks 1-8 (lladam2p95h, lladam2p95hx2 ... x8)
+TAGS = {**{f"B{k}": "lladab2" + ("" if k == 1 else "x" if k == 2 else f"x{k}") for k in range(1, 11)},
+        **{f"H{k}": "lladam2p95h" + ("" if k == 1 else f"x{k}") for k in range(1, 9)}}
 path = lambda tag: f"{ROOT}/data/synth/aug_naive_{tag}/gsm8k/n1000/train.jsonl"
 ch = {k: read(path(t)) for k, t in TAGS.items() if glob.glob(path(t)) and len(read(path(t))) >= 1000}
-# (set name, chunks, added chunk, student)
-SETS = [("B 1k", ["B1"], None, "aug1k_naivelladab2_gsm8k_n1000_s43"),
-        ("B 2k", ["B1", "B2"], "B2", "aug2k_lladab2_gsm8k_n2000_s43"),
-        ("B 3k", ["B1", "B2", "B3"], "B3", "aug3k_b3k_gsm8k_n3000_s43"),
-        ("B 4k", ["B1", "B2", "B3", "B4"], "B4", "aug4k_b4k_gsm8k_n4000_s43"),
-        ("B 5k", ["B1", "B2", "B3", "B4", "B5"], "B5", "aug5k_b5k_gsm8k_n5000_s43"),
-        ("B 2k + H 1k", ["B1", "B2", "H1"], "H1", "aug3k_b2kh1k_gsm8k_n3000_s43"),
-        ("B 2k + H 2k", ["B1", "B2", "H1", "H2"], "H2", "aug4k_b2kh2k_gsm8k_n4000_s43"),
-        ("B 2k + H 3k", ["B1", "B2", "H1", "H2", "H3"], "H3", "aug5k_b2kh3k_gsm8k_n5000_s43")]
+# (set name, chunks, added chunk, student); students as named by run_scale_5k.sh / run_scale_10k.sh
+SETS = ([("B 1k", ["B1"], None, "aug1k_naivelladab2_gsm8k_n1000_s43"),
+         ("B 2k", ["B1", "B2"], "B2", "aug2k_lladab2_gsm8k_n2000_s43")]
+        + [(f"B {k}k", [f"B{i}" for i in range(1, k + 1)], f"B{k}", f"aug{k}k_b{k}k_gsm8k_n{k}000_s43") for k in range(3, 11)]
+        + [(f"B 2k + H {h}k", ["B1", "B2"] + [f"H{i}" for i in range(1, h + 1)], f"H{h}",
+            f"aug{h + 2}k_b2kh{h}k_gsm8k_n{h + 2}000_s43") for h in range(1, 9)])
 
 
 def score(name):
