@@ -27,6 +27,8 @@ other seed as B) then goes either
   skel=1          onto the canvas as a skeleton: only structure words (STRUCT: function words, quantity words,
                   units) and punctuation kept, every name, noun, verb and number masked, so the story slots are
                   open for the passage (skeleton_canvas; skel_keep < 1 also masks some structure words)  (arm 3)
+blk=N decodes in blocks of N tokens instead of 32 (blk=128: one block, pure diffusion as in the LLaDA paper's main
+results; 2026-12-15 probe: does dropping the semi-AR blocks make the problems more diverse?).
 mplan=1 takes the passages chosen by closeness to the seeds (material_plan.py --select profile); hard=1 asks for a
 problem that needs at least three calculation steps (MATERIAL_HARD), since passage problems came out easier than B's.
 
@@ -330,10 +332,10 @@ def main():
         name, _, kv = sp.partition(":")
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
                                bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
-                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0)
+                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0, blk=0)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
-            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard")
+            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard", "blk")
                     else float(v_))
         path = Path(args.out) if args.out else OUT / f"{name}.jsonl"
         if len(read(path)) >= (1 if args.out else len(rows)):
@@ -341,7 +343,7 @@ def main():
             continue
         convs_, dg = (material_convs(rows, seeds, a.seed_prompt, MATERIAL_PLANS[a.mplan], a.hard) if a.mat
                       else (convs, {}))
-        outs, src, sec = generate(llm, convs_, rows, seeds, a)
+        outs, src, sec = generate(llm, convs_, rows, seeds, a, block=a.blk or 32)
         if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
             src = [source_seed(r, seeds)["id"] for r in rows]
         # cut_solution with hard=1 only: B was made without it (8 of 128 tails), and more B must stay the same method
@@ -350,7 +352,7 @@ def main():
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
                             "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep,
-                            "mplan": a.mplan, "hard": a.hard},
+                            "mplan": a.mplan, "hard": a.hard, **({"blk": a.blk} if a.blk else {})},
                  "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
                  "seconds": round(sec, 2), "generator": "llada"}
                 for i, (r, o) in enumerate(zip(rows, outs))]
