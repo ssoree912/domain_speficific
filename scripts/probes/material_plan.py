@@ -17,9 +17,11 @@ Output: data/synth/probe_methods/material_plan.jsonl  {uid, dg_id, task, materia
 --select profile (2026-12-07): random passages were mostly science / history (an endotherm, Islamic architecture), and
 the seed-canvas arm used the passage in only 26% of its problems. PANGEA picks general data by a domain profile; here
 the profile is the 100 GSM8K seeds. Each passage is scored by its mean cosine to its 5 nearest seeds (all-mpnet-base-v2,
-the passage cut as used); passages within cosine --max-test-sim of a GSM8K test question are dropped (no test
-leakage). The top 2 x --n passages are kept and shuffled (seed 0) so the pool is not only the most seed-like ones;
-uid i gets passage i.
+the passage cut as used). The top 2 x --n passages are kept and shuffled (seed 0) so the pool is not only the most
+seed-like ones; uid i gets passage i.
+The GSM8K test set is not read here (2026-12-15, user: the test set is unknown when the data are made). An earlier
+version dropped passages within cosine 0.7 of a test question; it dropped none, so every plan it made is the same
+without that step.
 Output: data/synth/probe_methods/material_plan_profile.jsonl  {uid, dg_id, task, material, score}"""
 import argparse, json, random, re
 from pathlib import Path
@@ -54,7 +56,6 @@ def main():
     ap.add_argument("--n", type=int, default=1600, help="uids naive-00000 ... (the 1k runs use 1,600 prompts)")
     ap.add_argument("--max-words", type=int, default=90)
     ap.add_argument("--select", choices=["random", "profile"], default="random")
-    ap.add_argument("--max-test-sim", type=float, default=0.7, help="profile: drop passages this close to a GSM8K test question")
     ap.add_argument("--pool-n", type=int, default=0,
                     help="profile: the top 2 x pool-n passages are shuffled (seed 0) for the first uids and the next ones "
                          "(seed 1) for the rest, so --n 4200 --pool-n 1600 extends the 1,600-uid plan and keeps its uids")
@@ -85,12 +86,9 @@ def main():
         model = SentenceTransformer(str(ROOT / "model" / "all-mpnet-base-v2"))
         enc = lambda xs: model.encode(xs, batch_size=128, normalize_embeddings=True, show_progress_bar=False)
         seeds = [json.loads(l)["question"] for l in open(ROOT / "data/seeds/gsm8k.jsonl")]
-        test = pd.read_parquet(ROOT / "data/eval/gsm8k/test.parquet").question.tolist()
-        E, Es, Et = enc(mats), enc(seeds), enc(test)
+        E, Es = enc(mats), enc(seeds)
         top5 = np.sort(E @ Es.T, axis=1)[:, -5:].mean(1)
-        leak = (E @ Et.T).max(1) > args.max_test_sim
-        print(f"profile: {leak.sum()} passages within cosine {args.max_test_sim} of a GSM8K test question dropped")
-        ranked = [i for i in np.argsort(-top5) if not leak[i]]
+        ranked = list(np.argsort(-top5))
         P = args.pool_n or args.n
         head, tail = list(ranked[: 2 * P]), list(ranked[2 * P: 2 * P + 2 * max(0, args.n - 2 * P)])
         random.Random(0).shuffle(head)
