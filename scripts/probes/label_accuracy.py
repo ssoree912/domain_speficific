@@ -40,7 +40,6 @@ def main():
                 fh.write(json.dumps({"uid": g["uid"], "question": g["instruction"], "generator": "gsm8k-train"}) + "\n")
         print(f"{args.n} gold problems -> {d / 'questions.jsonl'}")
         return
-    calc = re.compile(r"\d[\d,.]*\s*(?:[-+*/×x÷]\s*\d[\d,.]*\s*)+=\s*\$?\d")
     rows = read(d / "annotate.jsonl")
     got = [num(r["label_answer"]) for r in rows]
     has = [g is not None for g in got]
@@ -55,7 +54,6 @@ def main():
         f"{lab} {sum(r for r, row in zip(right, rows) if f(gsteps[row['uid']])) / max(1, sum(1 for row in rows if f(gsteps[row['uid']]))):.2f}"
         f" (n {sum(1 for row in rows if f(gsteps[row['uid']]))})"
         for lab, f in [("<=2", lambda s: s <= 2), ("3", lambda s: s == 3), ("4", lambda s: s == 4), (">=5", lambda s: s >= 5)]))
-    print(f"  calc lines per label (mean): {sum(len(calc.findall(r['output'])) for r in rows) / n:.2f}")
 
 
 main()
