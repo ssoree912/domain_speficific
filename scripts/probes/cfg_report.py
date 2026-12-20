@@ -7,6 +7,10 @@ For each probe set (128 prompts, data/synth/probe_methods/gsm8k/<name>.jsonl) an
               llada_B2 by uid, item bootstrap) and on the problems that pass
   integer     the T-0 answer is a whole number (every GSM8K answer is)
   steps       calculation lines of the T-0 label ("number ... = number"), median and share <= 2 (difficulty)
+  own seed    cosine to the problem's own canvas seed (source_seed), mean
+  siblings    problems from the same canvas seed (86 pairs among the 128 prompts): pair cosine mean and share > 0.8.
+              The diagnosis found 30% of the synthetic 3k with a near-duplicate (real 3%), 79% of them siblings of
+              one seed (3,000 problems from 100 seeds)
 Reference: real GSM8K train problems under the same check (problem_diagnosis.py, set "real").
   /root/.venvs/embed/bin/python scripts/probes/cfg_report.py llada_B2 llada_B2cfgP1 ..."""
 import json, random, re, statistics as st, sys
@@ -53,8 +57,11 @@ def boot(x, paired=None, n=4000):
 names = sys.argv[1:]
 uids = [r["uid"] for r in read(P / "gsm8k/llada_B2.jsonl")][:128]
 m = SentenceTransformer(str(ROOT / "model/all-mpnet-base-v2"), device="cpu")
-Es = m.encode([s["question"] for s in read(ROOT / "data/seeds/gsm8k.jsonl")], normalize_embeddings=True)
+seeds = read(ROOT / "data/seeds/gsm8k.jsonl")
+Es = m.encode([s["question"] for s in seeds], normalize_embeddings=True)
+sidx = {s["id"]: i for i, s in enumerate(seeds)}
 base = {r["uid"]: same(r["answer_t0"], r["answer_t0.7"]) for r in read(P / "label_check/material_llada_B2.jsonl")}
+sib_rows = []
 print("| set | well-formed | seed copy (> 0.8) | pass / 128 | agree, all | agree − B2, paired | agree, pass | "
       "answer (T 0) | integer | steps median | steps <= 2 | label words |")
 print("|---|---|---|---|---|---|---|---|---|---|---|---|")
@@ -66,7 +73,12 @@ for name in names:
         continue
     us = [u for u in uids if u in gen and gen[u].get("question")]
     qs = [gen[u]["question"] for u in us]
-    ns = (m.encode(qs, normalize_embeddings=True) @ Es.T).max(1)
+    E = m.encode(qs, normalize_embeddings=True)
+    ns = (E @ Es.T).max(1)
+    own = [float(E[i] @ Es[sidx[gen[u]["source_seed"]]]) for i, u in enumerate(us) if gen[u].get("source_seed") in sidx]
+    pr = [float(E[i] @ E[j]) for i in range(len(us)) for j in range(i + 1, len(us))
+          if gen[us[i]].get("source_seed") and gen[us[i]].get("source_seed") == gen[us[j]].get("source_seed")]
+    sib_rows.append(f"| {name} | {np.mean(own):.3f} | {len(pr)} | {np.mean(pr):.3f} | {np.mean(np.array(pr) > 0.8):.2f} |")
     wf = [well_formed(q) for q in qs]
     ok = {u for u, w, s in zip(us, wf, ns) if w and s <= 0.8}
     ag = {u: same(r["answer_t0"], r["answer_t0.7"]) for u, r in lab.items()}
@@ -84,3 +96,6 @@ if real:
     stp = [steps(r["label_t0"]) for r in real]
     print(f"| real GSM8K train (problem_diag, {len(real)}) | | | | {boot([same(r['answer_t0'], r['answer_t2']) for r in real])} | | | "
           f"1.00 | | {st.median(stp)} | {np.mean([s <= 2 for s in stp]):.2f} | {st.median(len(r['label_t0'].split()) for r in real)} |")
+print("\n| set | cos to own canvas seed, mean | sibling pairs | sibling cos, mean | sibling pairs > 0.8 |")
+print("|---|---|---|---|---|")
+print("\n".join(sib_rows))
