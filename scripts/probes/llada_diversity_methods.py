@@ -31,6 +31,12 @@ blk=N decodes in blocks of N tokens instead of 32 (blk=128: one block, pure diff
 results; 2026-12-15 probe: does dropping the semi-AR blocks make the problems more diverse?).
 mplan=1 takes the passages chosen by closeness to the seeds (material_plan.py --select profile); hard=1 asks for a
 problem that needs at least three calculation steps (MATERIAL_HARD), since passage problems came out easier than B's.
+CFG (2026-12-20, docs/LLADA_ONLY_PLAN.md "CFG로 간격 메우기"): cfg=N, cfg_w=w. Every step runs a second, unconditional
+branch: the same sequence with one span replaced by [MASK] (same length, so positions line up; LLaDA's own CFG masks the
+whole prompt), and decodes from lu + (1 + w)(lc - lu), batched with the conditional branch (one forward of 2b rows).
+  cfg=1  the whole prompt (LLaDA paper)          cfg=2  the canvas's kept seed tokens (B): a condition placed in the
+  cfg=3  the WP sentence (needs wp=1)                   output, which an AR model cannot have; w < 0 weakens the seed
+wp=1 adds the WP sentence (well-posedness) to the Naive prompt before "Output only the problem."
 
   ~/.conda/envs/future-dllm/bin/python scripts/probes/llada_diversity_methods.py --spec llada_default: \
       --spec llada_B1:b_rho=0.6 --spec llada_C2:c_lam=10
@@ -48,6 +54,19 @@ OUT = ROOT / "data" / "synth" / "probe_methods" / "gsm8k"
 _M = {"__file__": str(ROOT / "scripts/probes/dllm_diversity_methods.py")}
 exec((ROOT / "scripts/probes/dllm_diversity_methods.py").read_text().split("\nap = argparse.ArgumentParser()")[0], _M)
 prompts, read, STOP = _M["prompts"], _M["read"], _M["STOP"]
+
+
+WP = ("Make sure the numbers are consistent with each other, nothing the question needs is missing, and the answer is "
+      "a whole number that follows from the information given.")
+
+
+def add_wp(convs):
+    out = []
+    for c in convs:
+        assert "\nOutput only the problem." in c[-1]["content"], "wp=1 needs the Naive prompt"
+        out.append(c[:-1] + [{**c[-1], "content": c[-1]["content"].replace(
+            "\nOutput only the problem.", "\n" + WP + "\nOutput only the problem.")}])
+    return out
 
 
 _ECHO = re.compile(r"^\s*(?:(?:here is|here's)[^:\n]{0,80}:\s*|example\s*\d*\s*:\s*|problem\s*:\s*)+", re.I)
@@ -241,6 +260,25 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                 seed_pos[r_, plen:plen + len(ids)] = torch.tensor([t != mask_id for t in ids], device="cuda")
                 src_ids.append(src["id"])
         attn = torch.cat([enc.attention_mask, torch.ones(b, gen_length, dtype=enc.attention_mask.dtype, device="cuda")], 1)
+        cfg = getattr(a, "cfg", 0)
+        if cfg:  # positions the unconditional branch masks
+            umask = torch.zeros_like(x, dtype=torch.bool)
+            if cfg == 1:
+                umask[:, :plen] = enc.attention_mask.bool()
+            elif cfg == 2:
+                umask = seed_pos.clone()
+            elif cfg == 3:
+                ps = prompts_[s:s + a.batch_size]
+                off = tok(ps, padding=True, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
+                for r_, p in enumerate(ps):
+                    c0 = p.find(WP)
+                    assert c0 >= 0, "cfg=3 needs wp=1"
+                    for i_, (u, v) in enumerate(off[r_]):
+                        if v > u and u < c0 + len(WP) and v > c0:
+                            umask[r_, i_] = True
+            attn2 = torch.cat([attn, attn])
+            if s == 0:
+                print(f"[llada] {a.name}: cfg={cfg} w={a.cfg_w}, masked per row {umask.sum(1).tolist()[:8]}", flush=True)
         for k in range(n_blocks):
             lo, hi = plen + k * block, plen + (k + 1) * block
             if a.release and k >= 1:  # staged release: this block's kept seed tokens, fixed while the earlier
@@ -259,7 +297,14 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                 masked = blk == mask_id
                 if not masked.any():
                     break
-                logits = model(x, attention_mask=attn).logits[:, lo:hi].float()
+                if cfg:
+                    xu = torch.where(umask, torch.full_like(x, mask_id), x)
+                    both = model(torch.cat([x, xu]), attention_mask=attn2).logits[:, lo:hi].float()
+                    lc, lu = both[:b], both[b:]
+                    logits = lu + (1 + a.cfg_w) * (lc - lu)
+                    del both, lc, lu
+                else:
+                    logits = model(x, attention_mask=attn).logits[:, lo:hi].float()
                 if a.c_lam and k == 0:  # C: repulsion while the opening (name, setting) is decided
                     guess = torch.where(masked, logits.argmax(-1), blk)
                     present = torch.zeros(b, V, device="cuda")
@@ -332,10 +377,12 @@ def main():
         name, _, kv = sp.partition(":")
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
                                bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
-                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0, blk=0)
+                               mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0, blk=0,
+                               cfg=0, cfg_w=0.0, wp=0)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
-            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard", "blk")
+            setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard", "blk",
+                                             "cfg", "wp")
                     else float(v_))
         path = Path(args.out) if args.out else OUT / f"{name}.jsonl"
         if len(read(path)) >= (1 if args.out else len(rows)):
@@ -343,6 +390,8 @@ def main():
             continue
         convs_, dg = (material_convs(rows, seeds, a.seed_prompt, MATERIAL_PLANS[a.mplan], a.hard) if a.mat
                       else (convs, {}))
+        if a.wp:
+            convs_ = add_wp(convs_)
         outs, src, sec = generate(llm, convs_, rows, seeds, a, block=a.blk or 32)
         if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
             src = [source_seed(r, seeds)["id"] for r in rows]
@@ -352,7 +401,8 @@ def main():
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
                             "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep,
-                            "mplan": a.mplan, "hard": a.hard, **({"blk": a.blk} if a.blk else {})},
+                            "mplan": a.mplan, "hard": a.hard, **({"blk": a.blk} if a.blk else {}),
+                            **({"cfg": a.cfg, "cfg_w": a.cfg_w} if a.cfg else {}), **({"wp": 1} if a.wp else {})},
                  "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
                  "seconds": round(sec, 2), "generator": "llada"}
                 for i, (r, o) in enumerate(zip(rows, outs))]
