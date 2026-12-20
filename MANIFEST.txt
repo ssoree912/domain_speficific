@@ -1,0 +1,16 @@
+domain_speficific data for the LLaDA-only pipeline (2026-12-14). Unpack in the repo root: tar xzf <this file>
+  data/seeds/                          GSM8K seeds (100, random_state 0) and other domains' seed files
+  data/train/gsm8k/                    openai/gsm8k train (7,473) + gold_n1000 / gold_n500 (real GSM8K 1k comparison)
+  data/eval/gsm8k/                     openai/gsm8k test (1,319)
+  data/general/cot_collection/         general data: kaist-ai/CoT-Collection with math / medical / finance / code removed
+                                       (filtered.parquet, 1,534,735 rows). The raw en.parquet is not included
+                                       (re-download: python scripts/download_data.py --parts cot_collection)
+  data/synth/aug_naive/                the Naive prompts (uid -> three seed examples) every LLaDA arm reads
+  data/synth/aug_naive_ar/             AR reference (read by the probe report)
+  data/synth/probe_methods/            passage plans (material_plan_profile.jsonl: 10,700 uids) and the 128-probe outputs
+  data/synth/aug_naive_llada*/         finished 1k chunks (generated questions, filter output, LLaDA labels, train.jsonl):
+                                       B = lladab2, lladab2x, lladab2x3..x5; M2p95h = lladam2p95h, lladam2p95hx2..x3;
+                                       lladam2, lladanaive (1k comparisons)
+  data/synth/aug_lladab2_2k/, mix_*/, scale/   the 2k-5k training sets of the scaling students
+  third_party/pangea/code/test_bench/data/test/  PANGEA test files (GSM8K_test.jsonl is what lm-eval scores)
+Not included: model weights (bash scripts/download_models.sh), the chunk being generated now (lladam2p95hx4 and later).

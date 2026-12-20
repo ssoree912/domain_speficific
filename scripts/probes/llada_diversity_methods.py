@@ -200,7 +200,7 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
     n_blocks, per_block = gen_length // block, max(1, steps // (gen_length // block))
     content = content_mask(tok, V) if a.c_lam else None
     hist, hist_n = (torch.zeros(V, device="cuda"), 0) if a.c_lam else (None, 0)
-    rng = random.Random(0)
+    rng = random.Random(getattr(a, "canvas_seed", 0))  # canvas_seed: another B mask pattern (best-of-k candidates)
     outs, src_ids, t0 = [], [], time.time()
     prompts_ = [tok.apply_chat_template(c, tokenize=False, add_generation_prompt=True) for c in convs]
     for s in range(0, len(convs), a.batch_size):
