@@ -36,7 +36,11 @@ branch: the same sequence with one span replaced by [MASK] (same length, so posi
 whole prompt), and decodes from lu + (1 + w)(lc - lu), batched with the conditional branch (one forward of 2b rows).
   cfg=1  the whole prompt (LLaDA paper)          cfg=2  the canvas's kept seed tokens (B): a condition placed in the
   cfg=3  the WP sentence (needs wp=1)                   output, which an AR model cannot have; w < 0 weakens the seed
+  cfg=4  the HD sentence (needs hd=1)
 wp=1 adds the WP sentence (well-posedness) to the Naive prompt before "Output only the problem."
+hd=1 adds the HD sentence (difficulty: at least four calculation steps) there. The 2026-12-20 diagnosis found synthetic
+problems easier than real ones (<= 2 calculation lines: mix 3k 0.46, real 0.27), and H, made with MATERIAL_HARD's
+"at least three steps", still 0.52 of 64: the instruction alone is mostly ignored, so CFG amplifies it.
 
   ~/.conda/envs/future-dllm/bin/python scripts/probes/llada_diversity_methods.py --spec llada_default: \
       --spec llada_B1:b_rho=0.6 --spec llada_C2:c_lam=10
@@ -58,14 +62,15 @@ prompts, read, STOP = _M["prompts"], _M["read"], _M["STOP"]
 
 WP = ("Make sure the numbers are consistent with each other, nothing the question needs is missing, and the answer is "
       "a whole number that follows from the information given.")
+HD = "Solving the problem must take at least four calculation steps, each using the result of an earlier step."
 
 
-def add_wp(convs):
+def add_wp(convs, sentence=WP):
     out = []
     for c in convs:
-        assert "\nOutput only the problem." in c[-1]["content"], "wp=1 needs the Naive prompt"
+        assert "\nOutput only the problem." in c[-1]["content"], "wp=1 / hd=1 needs the Naive prompt"
         out.append(c[:-1] + [{**c[-1], "content": c[-1]["content"].replace(
-            "\nOutput only the problem.", "\n" + WP + "\nOutput only the problem.")}])
+            "\nOutput only the problem.", "\n" + sentence + "\nOutput only the problem.")}])
     return out
 
 
@@ -267,14 +272,15 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                 umask[:, :plen] = enc.attention_mask.bool()
             elif cfg == 2:
                 umask = seed_pos.clone()
-            elif cfg == 3:
+            elif cfg in (3, 4):
+                span = WP if cfg == 3 else HD
                 ps = prompts_[s:s + a.batch_size]
                 off = tok(ps, padding=True, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
                 for r_, p in enumerate(ps):
-                    c0 = p.find(WP)
-                    assert c0 >= 0, "cfg=3 needs wp=1"
+                    c0 = p.find(span)
+                    assert c0 >= 0, "cfg=3 needs wp=1, cfg=4 needs hd=1"
                     for i_, (u, v) in enumerate(off[r_]):
-                        if v > u and u < c0 + len(WP) and v > c0:
+                        if v > u and u < c0 + len(span) and v > c0:
                             umask[r_, i_] = True
             attn2 = torch.cat([attn, attn])
             if s == 0:
@@ -378,11 +384,11 @@ def main():
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
                                bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
                                mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0, blk=0,
-                               cfg=0, cfg_w=0.0, wp=0)
+                               cfg=0, cfg_w=0.0, wp=0, hd=0)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
             setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard", "blk",
-                                             "cfg", "wp")
+                                             "cfg", "wp", "hd")
                     else float(v_))
         path = Path(args.out) if args.out else OUT / f"{name}.jsonl"
         if len(read(path)) >= (1 if args.out else len(rows)):
@@ -392,17 +398,21 @@ def main():
                       else (convs, {}))
         if a.wp:
             convs_ = add_wp(convs_)
+        if a.hd:
+            convs_ = add_wp(convs_, HD)
         outs, src, sec = generate(llm, convs_, rows, seeds, a, block=a.blk or 32)
         if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
             src = [source_seed(r, seeds)["id"] for r in rows]
-        # cut_solution with hard=1 only: B was made without it (8 of 128 tails), and more B must stay the same method
-        tidy = (lambda q: cut_solution(unecho(clean(q)))) if a.hard else (lambda q: unecho(clean(q)))
+        # cut_solution with hard=1 / hd=1 only: B was made without it (8 of 128 tails), and more B must stay the same
+        # method; a multi-step instruction makes LLaDA write a plan after the question (21 of 128 with hard=1)
+        tidy = (lambda q: cut_solution(unecho(clean(q)))) if a.hard or a.hd else (lambda q: unecho(clean(q)))
         recs = [{"uid": r["uid"], "seed_ids": r["seed_ids"], "question": tidy(o), "method": name,
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
                             "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep,
                             "mplan": a.mplan, "hard": a.hard, **({"blk": a.blk} if a.blk else {}),
-                            **({"cfg": a.cfg, "cfg_w": a.cfg_w} if a.cfg else {}), **({"wp": 1} if a.wp else {})},
+                            **({"cfg": a.cfg, "cfg_w": a.cfg_w} if a.cfg else {}), **({"wp": 1} if a.wp else {}),
+                            **({"hd": 1} if a.hd else {})},
                  "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
                  "seconds": round(sec, 2), "generator": "llada"}
                 for i, (r, o) in enumerate(zip(rows, outs))]

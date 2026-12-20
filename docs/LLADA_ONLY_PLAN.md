@@ -661,6 +661,19 @@
       | `llada_B2cfgP1` | 프롬프트 전체 (LLaDA 논문) | +1 |
 
       WP 문장: "Make sure the numbers are consistent with each other, nothing the question needs is missing, and the answer is a whole number that follows from the information given."
+    - **난이도 arm 추가 (2026-12-20, 사용자 승인, `scripts/run_cfg_probe_llada_hd.sh`, `logs/cfg_probe_llada_hd.log`, 첫 실행 순서가 끝나면 시작):**
+      - 이유: 진단에서 합성 문제가 더 쉬웠다(계산 2줄 이하 0.46 대 0.27). H는 "세 단계 이상" 지시를 넣고도 0.52였다. 지시만으로는 LLaDA가 거의 따르지 않으니 CFG로 키운다.
+      - HD 문장: "Solving the problem must take at least four calculation steps, each using the result of an earlier step." WP와 같은 자리(Naive 프롬프트의 "Output only the problem." 앞)에 넣는다. `hd=1`이 문장을 넣고, `cfg=4`가 조건 없는 쪽에서 그 문장(20토큰)을 가린다.
+
+        | arm | 가리는 구간 | w |
+        |---|---|---|
+        | `llada_B2hd` | 없음. 프롬프트에 HD 문장만 추가 | 0 (대조군) |
+        | `llada_B2hdcfgI1` | HD 문장 | +1 |
+
+      - 주 비교는 `llada_B2hdcfgI1` − `llada_B2hd`(CFG의 효과)다. `llada_B2hd` − `llada_B2`는 문장만의 효과다.
+      - 계산 줄 수가 실제 쪽(2줄 이하 0.32)으로 가는지와, 그 대가로 답 일치가 얼마나 떨어지는지를 같이 본다. 어려운 문제일수록 LLaDA 라벨 정답률이 낮다(2줄 이하 0.89, 5줄 이상 0.68).
+      - 두 arm 모두 `cut_solution`을 쓴다. 여러 단계를 요구하면 LLaDA가 문제 뒤에 풀이 계획을 쓰기 때문이다(hard=1에서 128개 중 21개). B2는 쓰지 않았다(꼬리 8개).
+      - 예정: 생성 약 1.5시간, 라벨 확인 2 × 약 2.3시간. 12-21 08–09시 무렵(UTC)에 끝나고, 보고서(`logs/cfg_probe_llada_report.md`)를 7개 arm 전부로 다시 쓴다.
     - 측정: 각 세트를 LLaDA로 라벨(온도 0, 학습 데이터와 같음)하고 한 번 더 푼다(온도 0.7, `material_label_check.py --n 128`). 지표는 답 일치(B2와 uid로 짝지은 차이), 필터 통과, seed 복사, 정수 답, 계산 줄 수, 필터 뒤 real AUC / Vendi / coverage다(`cfg_report.py`, `postfilter_report.py`). 실제 GSM8K의 일치율은 진단에서 가져온다.
     - 비용(스모크 테스트): CFG는 생성 시간이 2배다. 예정은 생성 약 4시간, 라벨 확인 6세트 × 약 2.3시간이다.
     - 다음: 가장 나은 arm의 w를 조정하고, 섞은 3k를 그 설정으로 다시 만들어 학생으로 잰다(17.51 → 22.21 중 얼마나 메우나). 사용자: 답이 같은 합성 문제만 고르는 것은 논문 기여가 아니다. 생성 단계에서 CFG로 간격을 메우는 것이 목표다. agree와 rand 모두 돌리지 않는다. 진단(위)은 CFG 효과를 잴 지표를 정하려고 계속한다.
