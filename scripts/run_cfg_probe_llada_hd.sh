@@ -16,8 +16,10 @@ step() { echo "[$(date '+%F %T')] $*"; }
 NEW=(llada_B2hd llada_B2hdcfgI1)
 ALL=(llada_B2cfgC1 llada_B2cfgCm05 llada_B2wp llada_B2wpcfgI1 llada_B2cfgP1 "${NEW[@]}")
 
-# wait for the first chain (run_cfg_probe_llada.sh, PID 1479987 started 2026-12-20 08:27) to free the GPU
-while kill -0 1479987 2>/dev/null; do sleep 300; done
+# wait for the first chain (run_cfg_probe_llada.sh, PID 1479987 started 2026-12-20 08:27) to free the GPU. Not kill -0:
+# PID 1 here does not reap orphans, so a finished chain stays a zombie (state Z) and kill -0 still succeeds
+alive() { local s; s=$(ps -o stat= -p "$1" 2>/dev/null); [ -n "$s" ] && [ "${s:0:1}" != Z ]; }
+while alive 1479987; do sleep 300; done
 step "first CFG chain finished; generate ${#NEW[@]} difficulty arms (128 prompts)"
 $SPY scripts/probes/llada_diversity_methods.py --n 128 --batch-size 16 \
   --spec "llada_B2hd:b_rho=0.85,hd=1" \
