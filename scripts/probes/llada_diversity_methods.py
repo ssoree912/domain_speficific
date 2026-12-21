@@ -39,8 +39,8 @@ whole prompt), and decodes from lu + (1 + w)(lc - lu), batched with the conditio
   cfg=4  the HD sentence (needs hd=1)
 wp=1 adds the WP sentence (well-posedness) to the Naive prompt before "Output only the problem."
 hd=1 adds the HD sentence (difficulty: at least four calculation steps) there. The 2026-12-20 diagnosis found synthetic
-problems easier than real ones (<= 2 calculation lines: mix 3k 0.46, real 0.27), and H, made with MATERIAL_HARD's
-"at least three steps", still 0.52 of 64: the instruction alone is mostly ignored, so CFG amplifies it.
+problems easier than real ones (<= 2 calculation lines: mix 3k 0.46, real 0.27). MATERIAL_HARD's "at least three
+steps" brought passage problems only to B's level (M2p95 0.61 -> 0.48, 2026-12-08), so CFG amplifies the sentence.
 
   ~/.conda/envs/future-dllm/bin/python scripts/probes/llada_diversity_methods.py --spec llada_default: \
       --spec llada_B1:b_rho=0.6 --spec llada_C2:c_lam=10

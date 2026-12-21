@@ -662,7 +662,8 @@
 
       WP 문장: "Make sure the numbers are consistent with each other, nothing the question needs is missing, and the answer is a whole number that follows from the information given."
     - **난이도 arm 추가 (2026-12-20, 사용자 승인, `scripts/run_cfg_probe_llada_hd.sh`, `logs/cfg_probe_llada_hd.log`, 첫 실행 순서가 끝나면 시작):**
-      - 이유: 진단에서 합성 문제가 더 쉬웠다(계산 2줄 이하 0.46 대 0.27). H는 "세 단계 이상" 지시를 넣고도 0.52였다. 지시만으로는 LLaDA가 거의 따르지 않으니 CFG로 키운다.
+      - 이유: 진단에서 합성 문제가 더 쉬웠다(계산 2줄 이하 0.46 대 0.27). 지시만으로는 실제 수준까지 가지 못했다. H의 "세 단계 이상" 지시는 소재 문단 조건(M2p95)에서 0.61을 0.48로, B 수준까지만 내렸다(12-08, 64쌍 −0.12 [−0.28, +0.03]). 진단의 H1도 0.52다. CFG로 지시를 키워 B보다 어렵게 만들 수 있는지 본다.
+      - 정정 (12-21): 처음에는 "H는 지시를 넣고도 0.52라 지시가 거의 따라지지 않는다"고 적었다. 지시가 없는 M2p95(0.61)와 비교하면 지시는 효과가 있었다. 다만 B 수준까지만이었다. B 캔버스(Naive 프롬프트, ρ 0.85)에 난이도 지시를 넣은 것은 `llada_B2hd`가 처음이다.
       - HD 문장: "Solving the problem must take at least four calculation steps, each using the result of an earlier step." WP와 같은 자리(Naive 프롬프트의 "Output only the problem." 앞)에 넣는다. `hd=1`이 문장을 넣고, `cfg=4`가 조건 없는 쪽에서 그 문장(20토큰)을 가린다.
 
         | arm | 가리는 구간 | w |
