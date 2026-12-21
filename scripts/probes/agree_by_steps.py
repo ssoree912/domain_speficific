@@ -14,6 +14,11 @@ def show(name, rows):
     print(f"{name:18s}", "  ".join(f"{k}: {sum(v)/len(v):.2f} (n {len(v):3d})" for k, v in sorted(out.items())))
 real = [json.loads(l) for l in open(D + "problem_diag/solves.jsonl")]
 show("real", [(steps(r["label_t0"]), same(r["answer_t0"], r["answer_t2"])) for r in real if r["set"] == "real"])
-for n in ["llada_B2", "llada_B2wp", "llada_B2wpcfgI1", "llada_B2hd", "llada_B2hdcfgI1"]:
-    rs = [json.loads(l) for l in open(D + f"label_check/material_{n}.jsonl")]
+import os
+for n in ["llada_B2", "llada_B2cfgC1", "llada_B2cfgCm05", "llada_B2wp", "llada_B2wpcfgI1", "llada_B2cfgP1", "llada_B2hd",
+          "llada_B2hdcfgI1", "llada_B2cfgC1wpI1", "llada_B2hdwpcfgI1"]:
+    f = D + f"label_check/material_{n}.jsonl"
+    if not os.path.exists(f):
+        continue
+    rs = [json.loads(l) for l in open(f)]
     show(n, [(steps(r["label_t0"]), same(r["answer_t0"], r["answer_t0.7"])) for r in rs])
