@@ -37,6 +37,8 @@ whole prompt), and decodes from lu + (1 + w)(lc - lu), batched with the conditio
   cfg=1  the whole prompt (LLaDA paper)          cfg=2  the canvas's kept seed tokens (B): a condition placed in the
   cfg=3  the WP sentence (needs wp=1)                   output, which an AR model cannot have; w < 0 weakens the seed
   cfg=4  the HD sentence (needs hd=1)
+cfgb=N, cfgb_w=w adds a second term (stacked CFG, 2026-12-21): three branches per step, decoded from
+lc + cfg_w (lc - lu_cfg) + cfgb_w (lc - lu_cfgb); e.g. cfg=2 (seed canvas) with cfgb=3 (WP sentence).
 wp=1 adds the WP sentence (well-posedness) to the Naive prompt before "Output only the problem."
 hd=1 adds the HD sentence (difficulty: at least four calculation steps) there. The 2026-12-20 diagnosis found synthetic
 problems easier than real ones (<= 2 calculation lines: mix 3k 0.46, real 0.27). MATERIAL_HARD's "at least three
@@ -265,15 +267,16 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                 seed_pos[r_, plen:plen + len(ids)] = torch.tensor([t != mask_id for t in ids], device="cuda")
                 src_ids.append(src["id"])
         attn = torch.cat([enc.attention_mask, torch.ones(b, gen_length, dtype=enc.attention_mask.dtype, device="cuda")], 1)
-        cfg = getattr(a, "cfg", 0)
-        if cfg:  # positions the unconditional branch masks
+        cfg, cfgb = getattr(a, "cfg", 0), getattr(a, "cfgb", 0)
+
+        def span_mask(kind):  # positions an unconditional branch masks
             umask = torch.zeros_like(x, dtype=torch.bool)
-            if cfg == 1:
+            if kind == 1:
                 umask[:, :plen] = enc.attention_mask.bool()
-            elif cfg == 2:
+            elif kind == 2:
                 umask = seed_pos.clone()
-            elif cfg in (3, 4):
-                span = WP if cfg == 3 else HD
+            elif kind in (3, 4):
+                span = WP if kind == 3 else HD
                 ps = prompts_[s:s + a.batch_size]
                 off = tok(ps, padding=True, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
                 for r_, p in enumerate(ps):
@@ -282,9 +285,15 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                     for i_, (u, v) in enumerate(off[r_]):
                         if v > u and u < c0 + len(span) and v > c0:
                             umask[r_, i_] = True
-            attn2 = torch.cat([attn, attn])
+            return umask
+
+        if cfg:  # one unconditional branch per CFG term (cfgb: a second term, its own span and weight)
+            umasks = [span_mask(cfg)] + ([span_mask(cfgb)] if cfgb else [])
+            ws = [a.cfg_w] + ([a.cfgb_w] if cfgb else [])
+            attnk = torch.cat([attn] * (1 + len(umasks)))
             if s == 0:
-                print(f"[llada] {a.name}: cfg={cfg} w={a.cfg_w}, masked per row {umask.sum(1).tolist()[:8]}", flush=True)
+                print(f"[llada] {a.name}: cfg={cfg} w={a.cfg_w}" + (f", cfgb={cfgb} w={a.cfgb_w}" if cfgb else "")
+                      + f", masked per row {[m.sum(1).tolist()[:8] for m in umasks]}", flush=True)
         for k in range(n_blocks):
             lo, hi = plen + k * block, plen + (k + 1) * block
             if a.release and k >= 1:  # staged release: this block's kept seed tokens, fixed while the earlier
@@ -304,11 +313,15 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                 if not masked.any():
                     break
                 if cfg:
-                    xu = torch.where(umask, torch.full_like(x, mask_id), x)
-                    both = model(torch.cat([x, xu]), attention_mask=attn2).logits[:, lo:hi].float()
-                    lc, lu = both[:b], both[b:]
-                    logits = lu + (1 + a.cfg_w) * (lc - lu)
-                    del both, lc, lu
+                    xus = [torch.where(m, torch.full_like(x, mask_id), x) for m in umasks]
+                    out = model(torch.cat([x] + xus), attention_mask=attnk).logits[:, lo:hi].float()
+                    lc = out[:b]
+                    if len(ws) == 1:  # the one-term form used by every arm before cfgb (same numbers)
+                        lu = out[b:]
+                        logits = lu + (1 + ws[0]) * (lc - lu)
+                    else:  # composed: lc + sum_i w_i (lc - lu_i)
+                        logits = lc + sum(w * (lc - out[(i + 1) * b:(i + 2) * b]) for i, w in enumerate(ws))
+                    del out, lc
                 else:
                     logits = model(x, attention_mask=attn).logits[:, lo:hi].float()
                 if a.c_lam and k == 0:  # C: repulsion while the opening (name, setting) is decided
@@ -384,11 +397,11 @@ def main():
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
                                bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
                                mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0, blk=0,
-                               cfg=0, cfg_w=0.0, wp=0, hd=0)
+                               cfg=0, cfg_w=0.0, cfgb=0, cfgb_w=0.0, wp=0, hd=0)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
             setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard", "blk",
-                                             "cfg", "wp", "hd")
+                                             "cfg", "cfgb", "wp", "hd")
                     else float(v_))
         path = Path(args.out) if args.out else OUT / f"{name}.jsonl"
         if len(read(path)) >= (1 if args.out else len(rows)):
@@ -411,7 +424,8 @@ def main():
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
                             "mat": a.mat, "seed_prompt": a.seed_prompt, "skel": a.skel, "skel_keep": a.skel_keep,
                             "mplan": a.mplan, "hard": a.hard, **({"blk": a.blk} if a.blk else {}),
-                            **({"cfg": a.cfg, "cfg_w": a.cfg_w} if a.cfg else {}), **({"wp": 1} if a.wp else {}),
+                            **({"cfg": a.cfg, "cfg_w": a.cfg_w} if a.cfg else {}),
+                            **({"cfgb": a.cfgb, "cfgb_w": a.cfgb_w} if a.cfgb else {}), **({"wp": 1} if a.wp else {}),
                             **({"hd": 1} if a.hd else {})},
                  "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
                  "seconds": round(sec, 2), "generator": "llada"}
