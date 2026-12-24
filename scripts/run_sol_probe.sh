@@ -4,6 +4,7 @@
 # canvas seed is one of 10 seeds (--only-seeds 10), ~33 siblings per seed, so sibling duplicates show.
 #   llada_B2sub     reference: the B problems of the B 2k for those uids (already made, 2 tokens per step)
 #   llada_sol1p     (2) the seed's chain with new numbers                       sol=1 solp=1
+#   llada_sol1pG    (2) + a writing guide in the labeling prompt's form         sol=1 solp=1 guide=1 (user, 12-24)
 #   llada_sol1      (1) the seed's chain, its own numbers                       sol=1
 #   llada_sol3p     (4) new numbers, one input as x, asked for (backward)       sol=3 solp=1
 #   llada_sol2      (3) letters for the numbers (operations only)               sol=2
@@ -20,7 +21,7 @@ EPY=/root/.venvs/embed/bin/python
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 step() { echo "[$(date '+%F %T')] $*"; }
 S="gen=256,steps=256"
-ARMS=("llada_sol1p:sol=1,solp=1,$S" "llada_sol1:sol=1,$S" "llada_sol3p:sol=3,solp=1,$S" "llada_sol2:sol=2,$S"
+ARMS=("llada_sol1p:sol=1,solp=1,$S" "llada_sol1pG:sol=1,solp=1,guide=1,$S" "llada_sol1:sol=1,$S" "llada_sol3p:sol=3,solp=1,$S" "llada_sol2:sol=2,$S"
       "llada_sol1pM:sol=1,solp=1,mat=1,mplan=1,$S" "llada_B2st1:b_rho=0.85,steps=128"
       "llada_sol1pcfg:sol=1,solp=1,cfg=2,cfg_w=1,$S")
 NAMES=(llada_B2sub)

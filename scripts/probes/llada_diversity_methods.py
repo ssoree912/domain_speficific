@@ -93,15 +93,32 @@ SOL_TASK = {  # sol=1 numbers (1: the seed's, solp=1: new), sol=2 letters for th
        "solution solves it."}
 
 
-def sol_prompt(kind, examples, material=None):
-    """The Naive prompt (or with mat=1 the MATERIAL prompt's passage) with the solution-first task."""
-    head = f"Here are examples of grade-school math word problems:\n\n{examples}\n\n"
+# guide=1 (2026-12-24, user: write problems with a guide as detailed as the labeling prompt, gsm8k_annotation.txt): a
+# role line and rules, in the labeling prompt's form, against the failures of the solution-first smoke test (a constant
+# with no meaning in the story, "11 * 7"; numbers the chain does not have; every name "Sarah")
+SOL_GUIDE_HEAD = ("You are an expert writer of grade-school math word problems. Your task is to write one new problem "
+                  "that the solution written after it solves exactly.\n\n")
+SOL_GUIDE_RULES = """### Rules
+- Use every number the calculations start from exactly once, and no other numbers.
+- If a calculation uses a fixed number (7 days in a week, 60 minutes in an hour, 2 for "twice", 0.01 for a percent), say in words what it stands for.
+- Every calculation must follow from a sentence of the problem; the question asks for the result of the last calculation.
+- 2 to 4 sentences, a new story with new names, different from the examples; no hints or calculations in the problem.
+- Check that a student who reads only the problem can do every calculation, in order.
+
+"""
+
+
+def sol_prompt(kind, examples, material=None, guide=0):
+    """The Naive prompt (or with mat=1 the MATERIAL prompt's passage) with the solution-first task; guide=1 adds the
+    role line and SOL_GUIDE_RULES."""
+    head = (SOL_GUIDE_HEAD if guide else "") + f"Here are examples of grade-school math word problems:\n\n{examples}\n\n"
     where = ""
     if material is not None:
         head += f'Here is a passage on another topic:\n"""\n{material}\n"""\n\n'
         where = " set in the situation of the passage: use its people, places, objects or events, but do not copy it"
-    return (head + f"Write one new grade-school math word problem in the same style{where}. {SOL_TASK[kind]} Use a new "
-            "story, different from the examples.\nOutput the problem, then the given solution.")
+    return (head + (SOL_GUIDE_RULES if guide else "") + f"Write one new grade-school math word problem in the same "
+            f"style{where}. {SOL_TASK[kind]} Use a new story, different from the examples.\n"
+            "Output the problem, then the given solution.")
 
 
 GSM8K_TRAIN = ROOT / "data" / "train" / "gsm8k" / "train.parquet"
@@ -262,13 +279,13 @@ def sol_chain(uid, src, chains, kind, solp):
     return {"text": chain_text(lines), "answer": fmt_num(lines[-1][2]), "perturbed": perturbed, "steps": len(lines)}
 
 
-def sol_convs(rows, seeds, kind, plan_path=None):
-    """Prompts for sol=kind; with plan_path (mat=1) each uid's passage goes in as in MATERIAL."""
+def sol_convs(rows, seeds, kind, plan_path=None, guide=0):
+    """Prompts for sol=kind; with plan_path (mat=1) each uid's passage goes in as in MATERIAL; guide=1 the rules."""
     by_id = {s["id"]: s for s in seeds}
     plan = {p["uid"]: p for p in read(plan_path)} if plan_path else None
     convs = [[{"role": "user", "content": sol_prompt(kind, "\n\n".join(
         f"Example {k + 1}: {by_id[i]['question']}" for k, i in enumerate(r["seed_ids"])),
-        plan[r["uid"]]["material"] if plan else None)}] for r in rows]
+        plan[r["uid"]]["material"] if plan else None, guide)}] for r in rows]
     return convs, ({r["uid"]: plan[r["uid"]]["dg_id"] for r in rows} if plan else {})
 
 
@@ -624,11 +641,12 @@ def main():
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
                                bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
                                mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0, blk=0,
-                               cfg=0, cfg_w=0.0, cfgb=0, cfgb_w=0.0, wp=0, hd=0, sol=0, solp=0, gen=128, steps=64)
+                               cfg=0, cfg_w=0.0, cfgb=0, cfgb_w=0.0, wp=0, hd=0, sol=0, solp=0, gen=128, steps=64,
+                               guide=0)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
             setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard", "blk",
-                                             "cfg", "cfgb", "wp", "hd", "sol", "solp", "gen", "steps")
+                                             "cfg", "cfgb", "wp", "hd", "sol", "solp", "gen", "steps", "guide")
                     else float(v_))
         a.sol_info = {}
         if a.sol:
@@ -637,7 +655,7 @@ def main():
         if len(read(path)) >= (1 if args.out else len(rows)):
             print(f"{name}: already there ({path})")
             continue
-        convs_, dg = (sol_convs(rows, seeds, a.sol, MATERIAL_PLANS[a.mplan] if a.mat else None) if a.sol
+        convs_, dg = (sol_convs(rows, seeds, a.sol, MATERIAL_PLANS[a.mplan] if a.mat else None, a.guide) if a.sol
                       else material_convs(rows, seeds, a.seed_prompt, MATERIAL_PLANS[a.mplan], a.hard) if a.mat
                       else (convs, {}))
         if a.wp:
@@ -658,7 +676,7 @@ def main():
                             **({"cfg": a.cfg, "cfg_w": a.cfg_w} if a.cfg else {}),
                             **({"cfgb": a.cfgb, "cfgb_w": a.cfgb_w} if a.cfgb else {}), **({"wp": 1} if a.wp else {}),
                             **({"hd": 1} if a.hd else {}),
-                            **({"sol": a.sol, "solp": a.solp} if a.sol else {}),
+                            **({"sol": a.sol, "solp": a.solp} if a.sol else {}), **({"guide": 1} if a.guide else {}),
                             **({"gen": a.gen} if a.gen != 128 else {}), **({"steps": a.steps} if a.steps != 64 else {})},
                  "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
                  **({"chain": a.sol_info[r["uid"]]} if a.sol else {}),
