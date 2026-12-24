@@ -43,6 +43,22 @@ wp=1 adds the WP sentence (well-posedness) to the Naive prompt before "Output on
 hd=1 adds the HD sentence (difficulty: at least four calculation steps) there. The 2026-12-20 diagnosis found synthetic
 problems easier than real ones (<= 2 calculation lines: mix 3k 0.46, real 0.27). MATERIAL_HARD's "at least three
 steps" brought passage problems only to B's level (M2p95 0.61 -> 0.48, 2026-12-08), so CFG amplifies the sentence.
+Solution-first canvas (2026-12-24, docs/LLADA_ONLY_PLAN.md "풀이 먼저 캔버스"): sol=1. B keeps 15% of the seed's surface
+tokens, so the problem follows the seed's sentence frame (siblings 0.30 > 0.8 at 3k, real 0.03) while nothing holds
+its numbers together (answer agreement 0.71, real 0.85). Here the seed's math is laid instead of its words: the
+problem region (the seed's length + 8 tokens) is all [MASK], then "Solution:" and the seed's calculation chain (the
+<<expr=result>> annotations of its GSM8K solution, one per line) and "The answer is: ..." stay fixed, EOS after. The
+problem is written for a solution that is already there (a condition after the output, which an AR model cannot
+have). solp=1 gives the chain new numbers (perturb_chain: the question's numbers get new values of similar size, the
+results are recomputed, whole results stay whole), so siblings of one seed share the operations but not the numbers.
+The known answer is stored (chain.answer) to measure well-posedness; it is not used to filter. sol=2 writes the chain
+with letters for its inputs and results (template_text: the operations only, LLaDA picks the numbers); sol=3 writes one
+input as x and asks for it (a backward problem from the same seed). mat=1 (mplan=1) adds the uid's general passage as
+in MATERIAL (story from the passage, math from the seed); cfg=2 masks the chain in the unconditional branch (chain
+CFG). Prompts: sol_prompt / SOL_TASK.
+gen=N sets the canvas length (default 128; sol needs 256), steps=N the sampling steps over it (default 64: two tokens
+per step for 128; steps = gen is one token per step: two neighbours unmasked in the same step from independent Gumbel
+draws are a likely source of "donuts donuts" / "each3").
 
   ~/.conda/envs/future-dllm/bin/python scripts/probes/llada_diversity_methods.py --spec llada_default: \
       --spec llada_B1:b_rho=0.6 --spec llada_C2:c_lam=10
@@ -65,6 +81,195 @@ prompts, read, STOP = _M["prompts"], _M["read"], _M["STOP"]
 WP = ("Make sure the numbers are consistent with each other, nothing the question needs is missing, and the answer is "
       "a whole number that follows from the information given.")
 HD = "Solving the problem must take at least four calculation steps, each using the result of an earlier step."
+
+SOL_TASK = {  # sol=1 numbers (1: the seed's, solp=1: new), sol=2 letters for the numbers, sol=3 one input as x
+    1: "Its solution is already written after it, one calculation per line: the problem must state exactly the numbers "
+       "the calculations start from and ask for the final answer, so that this solution solves it.",
+    2: "Its solution is already written after it, one calculation per line, with letters in place of the numbers: choose "
+       "a number for each letter the calculations start from, state those numbers in the problem and ask for the final "
+       "result, so that this solution solves it.",
+    3: "Its solution is already written after it, one calculation per line: the problem must state every number the "
+       "calculations start from except x, and the result of the last calculation, and ask for x, so that this "
+       "solution solves it."}
+
+
+def sol_prompt(kind, examples, material=None):
+    """The Naive prompt (or with mat=1 the MATERIAL prompt's passage) with the solution-first task."""
+    head = f"Here are examples of grade-school math word problems:\n\n{examples}\n\n"
+    where = ""
+    if material is not None:
+        head += f'Here is a passage on another topic:\n"""\n{material}\n"""\n\n'
+        where = " set in the situation of the passage: use its people, places, objects or events, but do not copy it"
+    return (head + f"Write one new grade-school math word problem in the same style{where}. {SOL_TASK[kind]} Use a new "
+            "story, different from the examples.\nOutput the problem, then the given solution.")
+
+
+GSM8K_TRAIN = ROOT / "data" / "train" / "gsm8k" / "train.parquet"
+_ANN = re.compile(r"<<([^=<>]+)=([^<>]+)>>")
+_CTOK = re.compile(r"\d+(?:\.\d+)?|\.\d+|[-+*/()]")
+
+
+def seed_chains(seeds):
+    """{seed id: [(expression tokens, result), ...]}: the calculator annotations (<<expr=result>>) of each seed's GSM8K
+    solution, in order. The seeds are GSM8K train rows (id gsm8k-<row>); data/seeds keeps the solution without the
+    annotations. A seed whose annotations do not parse or do not evaluate to their result is left out."""
+    import pandas as pd
+    df = pd.read_parquet(GSM8K_TRAIN)
+    out = {}
+    for s in seeds:
+        row = df.iloc[int(s["id"].split("-")[1])]
+        assert row["question"] == s["question"], s["id"]
+        steps = []
+        for expr, res in _ANN.findall(row["answer"]):
+            toks = _CTOK.findall(expr)
+            try:
+                r, v = float(res.replace(",", "")), eval("".join(toks), {"__builtins__": {}})
+            except Exception:
+                break
+            if "".join(toks) != expr.replace(" ", "") or abs(v - r) > 1e-6 * max(1.0, abs(r)):
+                break
+            steps.append((toks, r))
+        else:
+            if steps:
+                out[s["id"]] = steps
+    return out
+
+
+def fmt_num(v):
+    return str(int(round(v))) if abs(v - round(v)) < 1e-9 else f"{v:.4f}".rstrip("0").rstrip(".")
+
+
+def _new_value(v, rng):
+    """A new input of similar size and roundness (200 -> a multiple of 10 in 100..320, 1.80 -> 0.90..2.88)."""
+    if abs(v - round(v)) > 1e-9:
+        q = 0.05 if abs(v * 100 - round(v * 100)) < 1e-9 and round(v * 100) % 5 == 0 else 0.01
+        return max(q, round(round(v * rng.uniform(0.5, 1.6) / q) * q, 2))
+    v = int(round(v))
+    if v <= 1:
+        return v
+    if v <= 12:
+        return rng.randint(2, 12)
+    g = max([c for c in (10, 100, 1000, 10000, 100000) if v % c == 0 and c < v] or [5 if v % 5 == 0 else 1])
+    return max(g, int(round(v * rng.uniform(0.5, 1.6) / g)) * g)
+
+
+def chain_prog(steps, question):
+    """Each number of the chain classified: ("in", v) the question states it (an input); ("ref", j) it equals the
+    result of step j; ("const", v) any other (2 for "twice", 60, .01 for a percent); ("op", t) operators."""
+    qnums = {float(m.replace(",", "")) for m in re.findall(r"\d[\d,]*(?:\.\d+)?", question)}
+    prog, res0 = [], []
+    for toks, r in steps:
+        p = []
+        for t in toks:
+            if not (t[0].isdigit() or t[0] == "."):
+                p.append(("op", t))
+                continue
+            v = float(t)
+            j = next((j for j in range(len(res0) - 1, -1, -1) if abs(res0[j] - v) < 1e-9), None)
+            p.append(("ref", j) if j is not None else ("in", v) if v in qnums else ("const", v))
+        prog.append(p)
+        res0.append(r)
+    return prog, res0
+
+
+def orig_lines(steps, question):
+    prog, res0 = chain_prog(steps, question)
+    return [([res0[t] if k == "ref" else t for k, t in p], [k for k, _ in p], r) for p, r in zip(prog, res0)]
+
+
+def template_text(steps, question):
+    """sol=2: the chain with a letter for every input and every result; constants stay ("a * 2 = b")."""
+    prog, _ = chain_prog(steps, question)
+    letters, names, out = iter("abcdefghijkmnpqrstuvwyz"), {}, []
+    res_name = []
+    for p in prog:
+        e = []
+        for k, t in p:
+            if k == "op":
+                e.append(f" {t} " if t in "+-*/" else t)
+            elif k == "in":
+                if t not in names:
+                    names[t] = next(letters)
+                e.append(names[t])
+            elif k == "ref":
+                e.append(res_name[t])
+            else:
+                e.append(fmt_num(t))
+        res_name.append(next(letters))
+        out.append(f"{' '.join(''.join(e).split())} = {res_name[-1]}")
+    return "\n".join(out) + f"\nThe answer is: {res_name[-1]}"
+
+
+def perturb_chain(steps, question, rng, tries=300):
+    """The same calculations with new numbers, or None. A number the question states is an input and gets a new value;
+    a number equal to an earlier result is that result, recomputed; any other number is a constant and stays (2 for
+    "twice", 60, .01 for a percent). Every result must stay positive and below 1e7, and whole where it was whole."""
+    prog, res0 = chain_prog(steps, question)
+    inputs = sorted({v for p in prog for k, v in p if k == "in"})
+    if not inputs:
+        return None
+    for _ in range(tries):
+        new = {v: _new_value(v, rng) for v in inputs}
+        if all(abs(new[v] - v) < 1e-9 for v in inputs):
+            continue
+        res, lines = [], []
+        for p, r0 in zip(prog, res0):
+            nums = [t if k == "op" else (new[t] if k == "in" else res[t] if k == "ref" else t) for k, t in p]
+            try:
+                val = eval("".join(t if k == "op" else repr(float(n)) for (k, t), n in zip(p, nums)), {"__builtins__": {}})
+            except ZeroDivisionError:
+                break
+            whole0 = abs(r0 - round(r0)) < 1e-9
+            if not (0 < val < 1e7) or (whole0 and abs(val - round(val)) > 1e-6):
+                break
+            val = round(val) if whole0 else val
+            res.append(val)
+            lines.append((nums, [k for k, _ in p], val))
+        else:
+            return lines
+    return None
+
+
+def chain_text(lines, x=None):
+    """Calculation lines as GSM8K writes them ("300 / 2 = 150"), then "The answer is: <last result>". x: the input
+    value written as "x" (sol=3), followed by "x = <value>" and the answer x."""
+    out = []
+    for nums, kinds, val in lines:
+        e = "".join(f" {n} " if k == "op" and n in "+-*/" else n if k == "op" else
+                    "x" if x is not None and k == "in" and abs(n - x) < 1e-9 else fmt_num(n) for n, k in zip(nums, kinds))
+        out.append(f"{' '.join(e.split())} = {fmt_num(val)}")
+    if x is not None:
+        return "\n".join(out) + f"\nx = {fmt_num(x)}\nThe answer is: {fmt_num(x)}"
+    return "\n".join(out) + f"\nThe answer is: {fmt_num(lines[-1][2])}"
+
+
+def sol_chain(uid, src, chains, kind, solp):
+    """The chain laid on the canvas of one prompt. kind 1: numbers (the seed's, or with solp new ones drawn per uid);
+    2: letters (template_text, no known answer); 3: kind 1 with one input (drawn per uid) as x, asked for."""
+    steps = chains.get(src["id"])
+    if not steps:  # no usable annotations (1 of 100 seeds): the answer line only
+        return {"text": f"The answer is: {src['gold']}", "answer": src["gold"], "perturbed": False, "steps": 0}
+    if kind == 2:
+        return {"text": template_text(steps, src["question"]), "answer": None, "perturbed": False, "steps": len(steps)}
+    rng = random.Random(f"sol-{uid}")
+    lines = perturb_chain(steps, src["question"], rng) if solp else None
+    perturbed = lines is not None
+    lines = lines or orig_lines(steps, src["question"])
+    ins = sorted({n for nums, kinds, _ in lines for n, k in zip(nums, kinds) if k == "in"})
+    if kind == 3 and ins:
+        xv = random.Random(f"x-{uid}").choice(ins)
+        return {"text": chain_text(lines, x=xv), "answer": fmt_num(xv), "perturbed": perturbed, "steps": len(lines)}
+    return {"text": chain_text(lines), "answer": fmt_num(lines[-1][2]), "perturbed": perturbed, "steps": len(lines)}
+
+
+def sol_convs(rows, seeds, kind, plan_path=None):
+    """Prompts for sol=kind; with plan_path (mat=1) each uid's passage goes in as in MATERIAL."""
+    by_id = {s["id"]: s for s in seeds}
+    plan = {p["uid"]: p for p in read(plan_path)} if plan_path else None
+    convs = [[{"role": "user", "content": sol_prompt(kind, "\n\n".join(
+        f"Example {k + 1}: {by_id[i]['question']}" for k, i in enumerate(r["seed_ids"])),
+        plan[r["uid"]]["material"] if plan else None)}] for r in rows]
+    return convs, ({r["uid"]: plan[r["uid"]]["dg_id"] for r in rows} if plan else {})
 
 
 def add_wp(convs, sentence=WP):
@@ -236,6 +441,7 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
         b, plen = enc.input_ids.shape
         x = torch.full((b, plen + gen_length), mask_id, dtype=torch.long, device="cuda")
         x[:, :plen] = enc.input_ids
+        qlens = [None] * b  # sol: the length of the problem region (only it is decoded as the problem)
         seed_pos = torch.zeros_like(x, dtype=torch.bool)  # canvas positions holding a kept seed token (B)
         ban = torch.full_like(x, -1)                       # per position: a token id it may not take (repair)
         if init is not None:  # copy repair: the problem itself with its copied words masked, then EOS
@@ -257,6 +463,19 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                 ids = skeleton_canvas(tok, src["question"], mask_id, gen_length, a.skel_keep, rng)
                 x[r_, plen:plen + len(ids)] = torch.tensor(ids, device="cuda")
                 seed_pos[r_, plen:plen + len(ids)] = torch.tensor([t != mask_id for t in ids], device="cuda")
+                src_ids.append(src["id"])
+        elif getattr(a, "sol", 0):  # solution-first: problem region all [MASK], then the seed's calculations fixed
+            for r_, r in enumerate(rows[s:s + a.batch_size]):
+                src = source_seed(r, seeds)
+                info = sol_chain(r["uid"], src, a.chains, a.sol, a.solp)
+                qn = len(tok(src["question"], add_special_tokens=False)["input_ids"]) + 8
+                tail = tok("\n\nSolution:\n" + info["text"], add_special_tokens=False)["input_ids"]
+                assert qn + len(tail) < gen_length, f"canvas too short ({qn} + {len(tail)}): gen=256"
+                ids = ([mask_id] * qn + tail + [tok.eos_token_id] * gen_length)[:gen_length]
+                x[r_, plen:] = torch.tensor(ids, device="cuda")
+                seed_pos[r_, plen + qn:plen + qn + len(tail)] = True  # cfg=2 would mask the chain
+                qlens[r_] = qn
+                a.sol_info[r["uid"]] = info
                 src_ids.append(src["id"])
         elif a.b_rho is not None:  # B: another seed problem, a fraction rho masked
             for r_, r in enumerate(rows[s:s + a.batch_size]):
@@ -347,7 +566,7 @@ def generate(llm, convs, rows, seeds, a, gen_length=128, block=32, steps=64, ini
                         pick = torch.topk(conf[r], n_).indices
                         blk[r, pick] = x0[r, pick]
         for r in range(b):
-            outs.append(llm.decode(x[r, plen:].tolist()))
+            outs.append(llm.decode(x[r, plen:plen + (qlens[r] or gen_length)].tolist()))
             if a.c_lam:
                 row = torch.zeros(V, device="cuda")
                 row[x[r, plen:plen + block]] = 1.0
@@ -383,6 +602,9 @@ def main():
                     "1,600 prompts a 1k run used: --start 1600 --n 3200)")
     ap.add_argument("--repair", default="", help="copy repair of these seed copies (filter_questions.py --copies-out); "
                     "one spec (its temp), output --out or <name>.jsonl")
+    ap.add_argument("--only-seeds", type=int, default=0, help="keep only the prompts (of start..n-1) whose canvas seed "
+                    "(source_seed) is one of K seeds (random.Random(0) among the seeds with a calculation chain): about "
+                    "n/100 siblings per seed, so sibling duplicates show in a probe (2026-12-24)")
     args = ap.parse_args()
     if args.repair:
         return repair_main(args)
@@ -390,6 +612,11 @@ def main():
     if args.n > len(rows):
         rows, convs = more_prompts(rows, convs, seeds, args.n)
     rows, convs = rows[args.start:], convs[args.start:]
+    if args.only_seeds:
+        pick = set(random.Random(0).sample(sorted(seed_chains(seeds)), args.only_seeds))
+        keep = [i for i, r in enumerate(rows) if source_seed(r, seeds)["id"] in pick]
+        rows, convs = [rows[i] for i in keep], [convs[i] for i in keep]
+        print(f"[llada] --only-seeds {args.only_seeds}: {len(rows)} prompts, seeds {sorted(pick)}", flush=True)
     from llada_chat import LLaDAChat
     llm = LLaDAChat(args.model, batch_size=args.batch_size)
     for sp in args.spec:
@@ -397,28 +624,32 @@ def main():
         a = argparse.Namespace(name=name, temp=1.0, b_rho=None, c_lam=0.0, batch_size=args.batch_size,
                                bridge=0, edge_rho=0.5, open_tokens=8, release=0.0,
                                mat=0, seed_prompt=0, skel=0, skel_keep=1.0, mplan=0, hard=0, blk=0,
-                               cfg=0, cfg_w=0.0, cfgb=0, cfgb_w=0.0, wp=0, hd=0)
+                               cfg=0, cfg_w=0.0, cfgb=0, cfgb_w=0.0, wp=0, hd=0, sol=0, solp=0, gen=128, steps=64)
         for item in filter(None, kv.split(",")):
             k_, v_ = item.split("=")
             setattr(a, k_, int(v_) if k_ in ("bridge", "open_tokens", "mat", "seed_prompt", "skel", "mplan", "hard", "blk",
-                                             "cfg", "cfgb", "wp", "hd")
+                                             "cfg", "cfgb", "wp", "hd", "sol", "solp", "gen", "steps")
                     else float(v_))
+        a.sol_info = {}
+        if a.sol:
+            a.chains = seed_chains(seeds)
         path = Path(args.out) if args.out else OUT / f"{name}.jsonl"
         if len(read(path)) >= (1 if args.out else len(rows)):
             print(f"{name}: already there ({path})")
             continue
-        convs_, dg = (material_convs(rows, seeds, a.seed_prompt, MATERIAL_PLANS[a.mplan], a.hard) if a.mat
+        convs_, dg = (sol_convs(rows, seeds, a.sol, MATERIAL_PLANS[a.mplan] if a.mat else None) if a.sol
+                      else material_convs(rows, seeds, a.seed_prompt, MATERIAL_PLANS[a.mplan], a.hard) if a.mat
                       else (convs, {}))
         if a.wp:
             convs_ = add_wp(convs_)
         if a.hd:
             convs_ = add_wp(convs_, HD)
-        outs, src, sec = generate(llm, convs_, rows, seeds, a, block=a.blk or 32)
+        outs, src, sec = generate(llm, convs_, rows, seeds, a, gen_length=a.gen, block=a.blk or 32, steps=a.steps)
         if a.seed_prompt:  # arm 1: seed D was in the prompt, not on the canvas
             src = [source_seed(r, seeds)["id"] for r in rows]
         # cut_solution with hard=1 / hd=1 only: B was made without it (8 of 128 tails), and more B must stay the same
         # method; a multi-step instruction makes LLaDA write a plan after the question (21 of 128 with hard=1)
-        tidy = (lambda q: cut_solution(unecho(clean(q)))) if a.hard or a.hd else (lambda q: unecho(clean(q)))
+        tidy = (lambda q: cut_solution(unecho(clean(q)))) if a.hard or a.hd or a.sol else (lambda q: unecho(clean(q)))
         recs = [{"uid": r["uid"], "seed_ids": r["seed_ids"], "question": tidy(o), "method": name,
                  "params": {"temp": a.temp, "b_rho": a.b_rho, "c_lam": a.c_lam, "bridge": a.bridge,
                             "edge_rho": a.edge_rho, "open_tokens": a.open_tokens, "release": a.release,
@@ -426,8 +657,11 @@ def main():
                             "mplan": a.mplan, "hard": a.hard, **({"blk": a.blk} if a.blk else {}),
                             **({"cfg": a.cfg, "cfg_w": a.cfg_w} if a.cfg else {}),
                             **({"cfgb": a.cfgb, "cfgb_w": a.cfgb_w} if a.cfgb else {}), **({"wp": 1} if a.wp else {}),
-                            **({"hd": 1} if a.hd else {})},
+                            **({"hd": 1} if a.hd else {}),
+                            **({"sol": a.sol, "solp": a.solp} if a.sol else {}),
+                            **({"gen": a.gen} if a.gen != 128 else {}), **({"steps": a.steps} if a.steps != 64 else {})},
                  "source_seed": src[i] if src else None, **({"dg_id": dg[r["uid"]]} if dg else {}),
+                 **({"chain": a.sol_info[r["uid"]]} if a.sol else {}),
                  "seconds": round(sec, 2), "generator": "llada"}
                 for i, (r, o) in enumerate(zip(rows, outs))]
         if args.out:  # training data: drop empty, duplicate and seed-copy questions
